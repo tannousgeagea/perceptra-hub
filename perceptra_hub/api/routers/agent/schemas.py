@@ -35,7 +35,13 @@ class RegisterAgentResponse(BaseModel):
     install_command: str
     status: str
 
-class AgentStatsResponse(BaseModel):
+class AgentVersionFields(BaseModel):
+    version: Optional[str] = Field(None, description="Release the agent reports, e.g. v0.13.35")
+    latest_version: Optional[str] = Field(None, description="This hub's release, the one its agents should run (None if unknown)")
+    update_available: bool = False
+    update_image: Optional[str] = Field(None, description="The image to pull, when an update is available")
+
+class AgentStatsResponse(AgentVersionFields):
     agent_id: str
     name: str
     status: str
@@ -51,7 +57,7 @@ class AgentStatsResponse(BaseModel):
     uptime_seconds: Optional[float]
     created_at: str
 
-class AgentListResponse(BaseModel):
+class AgentListResponse(AgentVersionFields):
     agent_id: str
     name: str
     status: str
@@ -61,6 +67,8 @@ class AgentListResponse(BaseModel):
     system_info: Dict
     active_jobs: int
     max_concurrent_jobs: int
+    completed_jobs: int = 0
+    failed_jobs: int = 0
     last_heartbeat: Optional[str]
     uptime_seconds: Optional[float]
     created_at: str

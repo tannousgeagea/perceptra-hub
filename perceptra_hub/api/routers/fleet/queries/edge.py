@@ -58,6 +58,7 @@ class ModelReport(BaseModel):
     version_id: Optional[str] = Field(None, max_length=255, description="The version running now (None if none)")
     status: Literal["pending", "downloading", "running", "failed", "rolled_back"] = "running"
     failed_version_id: Optional[str] = Field(None, max_length=255, description="The version that failed, when the device went back")
+    failed_rollout_id: Optional[str] = Field(None, max_length=64, description="The rollout it failed under; a newer rollout of the same version tries again")
     error: Optional[str] = Field(None, max_length=500)
 
 

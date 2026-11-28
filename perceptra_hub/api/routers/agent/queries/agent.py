@@ -101,7 +101,8 @@ async def list_agents(
         # Get active jobs for each
         results = []
         for agent in agents:
-            active_jobs = AgentManager.get_agent_active_jobs(agent)
+            # Active, completed and failed job counts (the card shows "N done")
+            stats = AgentManager.get_agent_stats(agent)
             results.append(AgentListResponse(
                 agent_id=agent.agent_id,
                 name=agent.name,
@@ -110,11 +111,14 @@ async def list_agents(
                 gpu_count=agent.gpu_count,
                 gpu_info=agent.gpu_info,
                 system_info=agent.system_info,
-                active_jobs=len(active_jobs),
+                active_jobs=stats['active_jobs'],
                 max_concurrent_jobs=agent.max_concurrent_jobs,
+                completed_jobs=stats['completed_jobs'],
+                failed_jobs=stats['failed_jobs'],
                 last_heartbeat=agent.last_heartbeat.isoformat() if agent.last_heartbeat else None,
                 created_at=agent.created_at.isoformat(),
-                uptime_seconds=(timezone.now() - agent.created_at).total_seconds() if agent.last_heartbeat else None
+                uptime_seconds=(timezone.now() - agent.created_at).total_seconds() if agent.last_heartbeat else None,
+                **agent_version_info(agent),
             ))
         
         return results
@@ -143,7 +147,8 @@ async def get_agent_stats(
         
         return AgentStatsResponse(
             **stats,
-            created_at=agent.created_at.isoformat()
+            created_at=agent.created_at.isoformat(),
+            **agent_version_info(agent),
         )
     
     return await get_stats()

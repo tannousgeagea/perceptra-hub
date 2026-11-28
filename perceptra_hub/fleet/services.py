@@ -162,6 +162,11 @@ def _apply_report(device: Device, report: dict, now) -> Optional[Rollout]:
     dm.reported_at = now
     if status == DeviceModel.Reported.FAILED and version is not None and failed is None:
         failed = version
+    failed_under = report.get("failed_rollout_id")
+    if failed is not None and failed_under and dm.rollout_id and str(dm.rollout.rollout_id) != failed_under:
+        # The device still reports a failure from an earlier rollout; the one asking now
+        # gets its own try (agents that don't send failed_rollout_id keep the old rule).
+        failed = None
     if failed is not None and dm.desired_version_id == failed.id:
         # The device gave up on the version (and, if it could, went back to the
         # one it ran before). Desired state follows reality: no retry loop.
