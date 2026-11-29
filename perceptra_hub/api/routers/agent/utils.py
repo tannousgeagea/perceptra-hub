@@ -9,6 +9,37 @@ from asgiref.sync import sync_to_async
 
 # ============= Helper Functions =============
 
+def _release(tag: Optional[str]):
+    """'v0.13.35' -> (0, 13, 35); None for 'dev', 'latest' or ''."""
+    parts = (tag or "").strip().lstrip("vV").split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def agent_version_info(agent: Agent) -> Dict[str, Any]:
+    """
+    The agent's release next to this hub's. CI publishes the agent with the hub's
+    tag, so the hub's own release is the one its agents should run. A hub built
+    without APP_VERSION can't tell: latest_version is None, no update is flagged.
+    """
+    from django.conf import settings
+    latest = settings.APP_VERSION or None
+    current, target = _release(agent.version), _release(latest)
+    if target is None:
+        update = False
+    elif current is None:
+        # Connected but reports no release: an agent from before versions were reported
+        update = bool(agent.last_heartbeat) and not agent.version
+    else:
+        update = current < target
+    return {
+        "version": agent.version or None,
+        "latest_version": latest,
+        "update_available": update,
+        "update_image": f"{settings.COMPUTE_AGENT_IMAGE}:{latest}" if update else None,
+    }
+
 async def authenticate_agent_from_header(
     x_agent_key: Optional[str] = Header(None),
     x_agent_secret: Optional[str] = Header(None)

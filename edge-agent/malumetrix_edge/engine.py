@@ -52,8 +52,12 @@ class Engine:
     def reports(self) -> List[dict]:
         out = []
         for model_id, st in list(self.store.state["models"].items()):
+            failed = st.get("failed_version")
             out.append({"model_id": model_id, "version_id": st.get("current"), "status": st.get("status") or "pending",
-                        "failed_version_id": st.get("failed_version"), "error": (st.get("error") or None) and st["error"][:500]})
+                        "failed_version_id": failed,
+                        # The rollout it failed under, so a newer rollout of the same version isn't failed by it
+                        "failed_rollout_id": st.get("failed_rollouts", {}).get(failed) if failed else None,
+                        "error": (st.get("error") or None) and st["error"][:500]})
         return out
 
     def current(self, model_id: str) -> Optional[dict]:
