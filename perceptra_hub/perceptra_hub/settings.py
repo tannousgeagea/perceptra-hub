@@ -201,6 +201,11 @@ APP_VERSION = env("APP_VERSION", "")
 AGENT_IMAGE_TAG = env("AGENT_IMAGE_TAG", "") or APP_VERSION or "latest"
 COMPUTE_AGENT_IMAGE = env("COMPUTE_AGENT_IMAGE", "tannousgeagea/perceptra-agent")
 EDGE_AGENT_IMAGE = env("EDGE_AGENT_IMAGE", "tannousgeagea/perceptra-edge-agent")
+# The address compute agents and edge devices use to reach this server, e.g.
+# "https://malumetrix.example.com" (the console's address works: it forwards /api).
+# Empty: install commands use the address the admin's browser used. BASE_URL and
+# FLEET_PUBLIC_BASE_URL are its older names.
+PUBLIC_URL = (env("PUBLIC_URL", "") or env("BASE_URL", "") or env("FLEET_PUBLIC_BASE_URL", "")).rstrip("/")
 
 # Internationalization
 # https://docs.djangoproject.com/en/4.2/topics/i18n/

@@ -24,6 +24,11 @@ def build_training_config(request_config: dict | None, model_defaults: dict | No
             if key == 'model_size' or value is None:
                 continue
             config[key] = value
+    # The size training will use, stated in the version's config (the deploy manifest's input_size)
+    if 'image_size' not in config and 'imgsz' not in config:
+        from dataclasses import fields
+        from training.trainers.base import TrainingConfig
+        config['image_size'] = next(f.default for f in fields(TrainingConfig) if f.name == 'image_size')
     return config
 
 

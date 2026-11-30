@@ -239,6 +239,8 @@ class YOLOTrainer(BaseTrainer):
                 if val_parts:
                     raw['val_loss'] = sum(val_parts)
             raw = {k: v for k, v in raw.items() if math.isfinite(v)}
+            # The final results carry no losses; the run's summary takes them from here
+            self._last_epoch_raw = raw
             self._call_progress(epoch, total, raw)
             # Also drive the standard epoch callback so DB is updated each epoch
             epoch_metrics = TrainingMetrics(
@@ -336,30 +338,35 @@ class YOLOTrainer(BaseTrainer):
                 if hasattr(results.box, 'map75'):
                     metrics_dict['mAP75'] = float(results.box.map75)
 
-            train_loss = 0.0
-            val_loss = None
+            # Ultralytics' final results_dict holds no losses: use the last epoch's
+            last = getattr(self, '_last_epoch_raw', None) or {}
+            train_loss = last.get('train_loss')
+            val_loss = last.get('val_loss')
 
             if hasattr(results, 'results_dict'):
                 rd = results.results_dict
-                train_loss = rd.get('train/loss', 0.0)
-                val_loss = rd.get('val/loss')
+                train_loss = rd.get('train/loss', train_loss)
+                val_loss = rd.get('val/loss', val_loss)
                 if 'metrics/precision(B)' in rd:
                     metrics_dict['precision'] = rd['metrics/precision(B)']
                 if 'metrics/recall(B)' in rd:
                     metrics_dict['recall'] = rd['metrics/recall(B)']
+                if 'metrics/mAP50-95(B)' in rd:
+                    metrics_dict['mAP50-95'] = rd['metrics/mAP50-95(B)']
 
             # Drop NaN/Inf values that can't be serialized
             metrics_dict = {
                 k: v for k, v in metrics_dict.items()
                 if isinstance(v, (int, float)) and math.isfinite(float(v))
             }
-            if train_loss and not math.isfinite(float(train_loss)):
-                logger.warning(f"Non-finite train_loss at epoch {epoch}, resetting to 0.0")
-                train_loss = 0.0
+            if train_loss is not None and not math.isfinite(float(train_loss)):
+                logger.warning(f"Non-finite train_loss at epoch {epoch}; leaving it out")
+                train_loss = None
 
             return TrainingMetrics(
                 epoch=epoch,
-                train_loss=float(train_loss),
+                # None when unknown, not a made-up 0.0
+                train_loss=float(train_loss) if train_loss is not None else None,
                 val_loss=float(val_loss) if val_loss is not None else None,
                 metrics=metrics_dict,
                 learning_rate=self.config.learning_rate

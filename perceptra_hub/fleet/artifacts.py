@@ -137,8 +137,10 @@ def ready_artifact(version, accepts: Optional[List[str]]) -> Optional[ModelArtif
 
 
 def public_base_url(request_base: str = "") -> str:
-    """Where devices reach this API; FLEET_PUBLIC_BASE_URL wins over the request's own address."""
-    return (os.getenv("FLEET_PUBLIC_BASE_URL") or request_base or "").rstrip("/")
+    """Where devices reach this API: settings.PUBLIC_URL (FLEET_PUBLIC_BASE_URL is its older
+    name), else the address the device's own request used."""
+    from django.conf import settings
+    return (settings.PUBLIC_URL or request_base or "").rstrip("/")
 
 
 def download_url(artifact: ModelArtifact, request_base: str = "") -> Tuple[str, "timezone.datetime"]:
