@@ -17,6 +17,15 @@ def _release(tag: Optional[str]):
     return tuple(int(p) for p in parts)
 
 
+def agent_uptime_seconds(agent: Agent) -> Optional[float]:
+    """How long the agent process has run, from the start time it reports; None if offline or unknown."""
+    import time
+    started = (agent.system_info or {}).get('started_at')
+    if not agent.is_online or not isinstance(started, (int, float)):
+        return None
+    return max(0.0, time.time() - started)
+
+
 def agent_version_info(agent: Agent) -> Dict[str, Any]:
     """
     The agent's release next to this hub's. CI publishes the agent with the hub's

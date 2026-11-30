@@ -39,6 +39,8 @@ POLL_INTERVAL = int(os.getenv('POLL_INTERVAL', '10'))  # seconds
 HEARTBEAT_INTERVAL = int(os.getenv('HEARTBEAT_INTERVAL', '30'))  # seconds
 # Baked into the image at build time: the hub release it belongs to
 AGENT_VERSION = os.getenv('AGENT_VERSION', 'dev')
+# When this agent process started (unix time), so the platform can show its uptime
+STARTED_AT = time.time()
 
 # Paths
 WORK_DIR = Path('/tmp/agent-work')
@@ -283,7 +285,8 @@ class SystemMonitor:
                 'memory_total': psutil.virtual_memory().total // (1024 * 1024),  # MB
                 'python_version': platform.python_version(),
                 'cuda_version': os.getenv('CUDA_VERSION', 'unknown'),
-                'docker_version': 'inside-container'
+                'docker_version': 'inside-container',
+                'started_at': STARTED_AT,
             }
         except Exception as e:
             logger.error(f'Failed to get system info: {e}')

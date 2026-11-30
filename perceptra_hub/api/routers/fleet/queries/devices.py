@@ -106,7 +106,9 @@ def _install(code: str) -> dict:
     from fleet.keys import CODE_TTL
     return {"code": code, "expires_at": (timezone.now() + CODE_TTL).isoformat(),
             # The published edge-agent image of this hub's release, for the docker command
-            "agent_image": f"{settings.EDGE_AGENT_IMAGE}:{settings.AGENT_IMAGE_TAG}"}
+            "agent_image": f"{settings.EDGE_AGENT_IMAGE}:{settings.AGENT_IMAGE_TAG}",
+            # The address devices use (settings.PUBLIC_URL); None: the console shows its own
+            "platform_url": settings.PUBLIC_URL or None}
 
 
 # ── Sites ────────────────────────────────────────────────────────────────────

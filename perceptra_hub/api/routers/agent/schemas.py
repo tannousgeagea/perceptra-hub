@@ -21,6 +21,7 @@ class SystemInfo(BaseModel):
     python_version: str
     cuda_version: Optional[str] = None
     docker_version: Optional[str] = None
+    started_at: Optional[float] = Field(None, description="When the agent process started (unix time); gives its uptime")
 
 class RegisterAgentRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
@@ -34,6 +35,8 @@ class RegisterAgentResponse(BaseModel):
     secret_key: str  # Only returned once!
     install_command: str
     status: str
+    api_url: str = Field("", description="The server address in the install command")
+    api_url_source: str = Field("", description='"setting" (PUBLIC_URL) or "browser"/"request" (a guess: check it)')
 
 class AgentVersionFields(BaseModel):
     version: Optional[str] = Field(None, description="Release the agent reports, e.g. v0.13.35")

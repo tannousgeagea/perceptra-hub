@@ -4,7 +4,7 @@ File: api/routers/agents.py
 """
 from os import getenv as env
 import io
-from fastapi import APIRouter, HTTPException, Depends, Header, File, UploadFile, Query
+from fastapi import APIRouter, HTTPException, Depends, Header, File, UploadFile, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
@@ -21,12 +21,14 @@ from api.routers.agent.schemas import *
 from api.routers.agent.utils import *
 
 router = APIRouter(prefix="/agents",)
-BASE_URL = env('BASE_URL', 'http://localhost:8000')
+# Install commands carry common_utils.public_url (settings.PUBLIC_URL, or the admin's browser address)
+from common_utils.public_url import public_url
 # ============= User-Facing Endpoints (Require Auth) =============
 
 @router.post("/register", response_model=RegisterAgentResponse)
 async def register_agent(
     request: RegisterAgentRequest,
+    http_request: Request,
     ctx: RequestContext = Depends(get_request_context)
 ):
     """
@@ -63,20 +65,23 @@ async def register_agent(
     api_key = await get_key()
     
     # Generate install command
+    api_url, api_url_source = public_url(http_request)
     install_command = _generate_install_command(
-        api_url=BASE_URL,
+        api_url=api_url,
         key_id=api_key.key_id,
         secret_key=secret_key,
         agent_id=agent.agent_id
     )
-    
+
     return RegisterAgentResponse(
         agent_id=agent.agent_id,
         name=agent.name,
         api_key=api_key.key_id,
         secret_key=secret_key,
         install_command=install_command,
-        status=agent.status
+        status=agent.status,
+        api_url=api_url,
+        api_url_source=api_url_source,
     )
 
 
@@ -117,7 +122,7 @@ async def list_agents(
                 failed_jobs=stats['failed_jobs'],
                 last_heartbeat=agent.last_heartbeat.isoformat() if agent.last_heartbeat else None,
                 created_at=agent.created_at.isoformat(),
-                uptime_seconds=(timezone.now() - agent.created_at).total_seconds() if agent.last_heartbeat else None,
+                uptime_seconds=agent_uptime_seconds(agent),
                 **agent_version_info(agent),
             ))
         
@@ -145,6 +150,8 @@ async def get_agent_stats(
         
         stats = AgentManager.get_agent_stats(agent)
         
+        # The manager's figure is the time since the last heartbeat, not uptime
+        stats['uptime_seconds'] = agent_uptime_seconds(agent)
         return AgentStatsResponse(
             **stats,
             created_at=agent.created_at.isoformat(),
@@ -234,6 +241,7 @@ async def revoke_api_key(
 @router.post("/keys/{agent_id}/regenerate", response_model=RegisterAgentResponse)
 async def regenerate_api_key(
     agent_id: str,
+    http_request: Request,
     ctx: RequestContext = Depends(get_request_context)
 ):
     """Regenerate API key for agent (revokes old key)"""
@@ -273,20 +281,23 @@ async def regenerate_api_key(
     agent, api_key, secret_key = await regenerate()
     
     # Generate new install command
+    api_url, api_url_source = public_url(http_request)
     install_command = _generate_install_command(
-        api_url=BASE_URL,
+        api_url=api_url,
         key_id=api_key.key_id,
         secret_key=secret_key,
         agent_id=agent.agent_id
     )
-    
+
     return RegisterAgentResponse(
         agent_id=agent.agent_id,
         name=agent.name,
         api_key=api_key.key_id,
         secret_key=secret_key,
         install_command=install_command,
-        status=agent.status
+        status=agent.status,
+        api_url=api_url,
+        api_url_source=api_url_source,
     )
 
 
