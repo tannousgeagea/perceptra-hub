@@ -9,7 +9,8 @@ never raises into the write.
 Job status follows its images (jobs.lifecycle). An image status change, a
 job image added or removed, or a new assignee re-syncs the job; the
 transition sends its own notice:
-- job → in_review                → "Job N is ready for review" (to the reviewers)
+- job → in_review                → "Job N is ready for review" (to the reviewers),
+                                   once its annotator approved every image
 - job → completed                → "Job N is complete"         (to the assignee and assigner)
 """
 import logging
@@ -122,8 +123,8 @@ def image_saved(sender, instance, created, raw=False, **kwargs):
     if instance._previous_status == instance.status:
         return
     image_id = instance.pk
-    # Whoever reviewed it closes the job, if this was the last one.
-    actor_id = instance.reviewed_by_id if instance.status in ('reviewed', 'approved', 'dataset') else None
+    # Whoever accepted it closes the job, if this was the last one.
+    actor_id = instance.reviewed_by_id if instance.status in ('approved', 'dataset') else None
     transaction.on_commit(lambda: _sync_image_jobs(image_id, actor_id))
 
 

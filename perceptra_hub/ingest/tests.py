@@ -146,6 +146,32 @@ class RegisterTest(IngestFixture):
         self.assertTrue(pi.marked_as_null)
 
 
+class AutoJobTest(IngestFixture):
+    def push(self, n, annotations):
+        # One request per image, as producers push them: each commits (and
+        # re-syncs its job's status) before the next arrives.
+        for i in range(n):
+            item = self.item(external_id=f"s-{i}", storage_key=f"images/s-{i}.jpg", annotations=annotations)
+            with self.captureOnCommitCallbacks(execute=True):
+                [result] = self.register(item, auto_assign_job=True)
+            self.assertEqual(result["status"], "created", result)
+
+    def test_pre_annotated_images_share_one_auto_job(self):
+        from jobs.models import Job
+
+        prediction = [{"external_id": "p", "class_name": "impurity", "bbox_xyxyn": [0.1, 0.1, 0.3, 0.3]}]
+        self.push(3, prediction)
+        [job] = Job.objects.filter(project=self.project)
+        self.assertEqual((job.name, job.images.count()), ("Auto Job 1", 3))
+
+    def test_auto_job_holds_fifty_images(self):
+        from jobs.models import Job
+
+        self.push(51, [])
+        self.assertEqual(sorted(Job.objects.filter(project=self.project).values_list("name", "image_count")),
+                         [("Auto Job 1", 50), ("Auto Job 2", 1)])
+
+
 class AnnotationUidTest(IngestFixture):
     """Every annotation carries the platform's own id next to the producer's external_id."""
 

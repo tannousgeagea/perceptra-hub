@@ -36,7 +36,7 @@ class Command(BaseCommand):
             changed.append(job.pk)
             self.stdout.write(
                 f"{job.project.name} / {job.name}: {job.status} → {status}  "
-                f"({progress.done} reviewed, {progress.waiting} to review, {progress.pending} to do, of {progress.total})"
+                f"({progress.done} accepted, {progress.waiting} to review, {progress.pending} to do, of {progress.total})"
             )
 
         if not changed:

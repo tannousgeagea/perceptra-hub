@@ -51,7 +51,7 @@ def get_jobs_for_project(
                     total=Count("images"),
                     annotated=Count("images", filter=Q(images__project_image__status="annotated")),
                     reviewed=Count("images", filter=Q(images__project_image__status="reviewed")),
-                    completed=Count("images", filter=Q(images__project_image__status="dataset")),
+                    completed=Count("images", filter=Q(images__project_image__status__in=("approved", "dataset"))),
                 )
                 .order_by('-created_at')
             )

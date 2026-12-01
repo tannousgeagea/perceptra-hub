@@ -43,7 +43,7 @@ async def list_jobs(
                     total=Count("images"),
                     annotated=Count("images", filter=Q(images__project_image__status="annotated")),
                     reviewed=Count("images", filter=Q(images__project_image__status="reviewed")),
-                    completed=Count("images", filter=Q(images__project_image__status="dataset")),
+                    completed=Count("images", filter=Q(images__project_image__status__in=("approved", "dataset"))),
                     rejected=Count("images", filter=Q(images__project_image__status="rejected")),
                 )
                 .order_by('-created_at')

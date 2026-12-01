@@ -1,8 +1,8 @@
 """
 A job's status follows the state of its images.
 
-    nothing left to do, all reviewed / in a dataset  → completed
-    nothing left to annotate or fix, some to review  → in_review
+    nothing left to do, all accepted / in a dataset  → completed
+    every image approved by its annotator, some still to accept → in_review
     work left (unannotated, sent back), has assignee → assigned
     work left, nobody on it                          → unassigned
 
@@ -22,9 +22,13 @@ from jobs.models import Job, JobImage, JobStatus
 
 logger = logging.getLogger(__name__)
 
-PENDING_STATUSES = ('unannotated', 'in_progress', 'rejected')
-WAITING_STATUSES = ('annotated',)
-DONE_STATUSES = ('reviewed', 'approved', 'dataset')
+# Image statuses through the workflow: boxes drawn ('annotated', model
+# predictions included) is still the annotator's work; the annotator's
+# Approve ('reviewed') hands it to the reviewers; a reviewer's Accept
+# ('approved') or a dataset closes it.
+PENDING_STATUSES = ('unannotated', 'in_progress', 'annotated', 'rejected')
+WAITING_STATUSES = ('reviewed',)
+DONE_STATUSES = ('approved', 'dataset')
 
 
 @dataclass(frozen=True)
