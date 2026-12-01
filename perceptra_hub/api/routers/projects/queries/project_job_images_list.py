@@ -32,19 +32,24 @@ def get_dowload_url(image:Image, expiration:int=3600):
     return image.get_download_url(expiration=expiration)
 
 
-# The job view's tabs, in display order. 'dataset' = completed (moved to a dataset).
-JOB_IMAGE_TABS = ("unannotated", "rejected", "annotated", "reviewed", "dataset")
+# The job view's tabs, in display order (jobs.lifecycle): 'annotated' has
+# boxes but is still the annotator's, 'reviewed' was approved by the
+# annotator and waits for a reviewer, 'approved' was accepted by one,
+# 'dataset' = moved to a dataset.
+JOB_IMAGE_TABS = ("unannotated", "rejected", "annotated", "reviewed", "approved", "dataset")
 
 
 class JobImageCounts(BaseModel):
     unannotated: int = 0
     rejected: int = 0      # sent back to the annotator ("needs fixes")
     annotated: int = 0
-    reviewed: int = 0
+    reviewed: int = 0      # approved by the annotator, waiting for a reviewer
+    approved: int = 0      # accepted by a reviewer
     dataset: int = 0
     marked_null: int = 0
     total: int = 0
-    # All jobs only: when the longest-waiting annotated image last changed (review backlog age).
+    # All jobs only: when the longest-waiting image to review last changed
+    # (review backlog age). The name predates 'reviewed' being that queue.
     oldest_annotated_at: Optional[datetime] = None
 
 
@@ -240,7 +245,7 @@ async def all_jobs_image_counts(
         queryset = _all_jobs_queryset(project_ctx.project)
         result = count_job_images(queryset)
         result["oldest_annotated_at"] = queryset.filter(
-            project_image__status="annotated"
+            project_image__status="reviewed"
         ).aggregate(oldest=Min("project_image__updated_at"))["oldest"]
         return result
 
@@ -263,11 +268,11 @@ async def list_all_jobs_images(
 ):
     """
     Images of every active job, as one list. The work queues (unannotated,
-    rejected, annotated) come oldest first, so what has waited longest is
-    reviewed or fixed first.
+    rejected, annotated, reviewed) come oldest first, so what has waited
+    longest is reviewed or fixed first.
     """
     project_ctx.require_project_access()
-    oldest_first = (status or "") in ("unannotated", "rejected", "annotated") or (q or "").startswith("status:")
+    oldest_first = (status or "") in ("unannotated", "rejected", "annotated", "reviewed") or (q or "").startswith("status:")
 
     @sync_to_async
     def build():

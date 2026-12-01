@@ -109,11 +109,13 @@ def review_image(project, project_image_id, approved, feedback, user):
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Image is already in a dataset"
             )
-        # Approving twice is a no-op error; rejecting a reviewed image is the point.
-        if approved and project_image.reviewed and project_image.status == 'reviewed':
+        # Approving twice is a no-op error (and must not undo a reviewer's
+        # Accept); rejecting a reviewed image is the point.
+        if approved and project_image.reviewed and project_image.status in ('reviewed', 'approved'):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Image already {project_image.status}"
+                detail="Image already accepted by a reviewer" if project_image.status == 'approved'
+                else "Image already approved, waiting for review",
             )
 
         _apply_review(project_image, approved, feedback, user, timezone.now())
@@ -186,7 +188,7 @@ async def resubmit_project_image(
                     detail="Only an image that was sent back can be resubmitted",
                 )
             project_image.resubmit(user=user)
-            project_image.save(update_fields=['annotated', 'status', 'metadata', 'updated_at'])
+            project_image.save(update_fields=['annotated', 'reviewed', 'status', 'metadata', 'updated_at'])
         return project_image
 
     project_image = await resubmit(project_ctx.project, project_ctx.user)
@@ -195,6 +197,126 @@ async def resubmit_project_image(
         "project_image_id": str(project_image.id),
         "status": project_image.status,
     }
+
+
+# ============= Reviewer Accept =============
+# The annotator's Approve hands an image to review ('reviewed'); a reviewer's
+# Accept closes it ('approved'). A job is complete once all are accepted.
+
+def _accept(project_image, user, now) -> None:
+    """Caller holds the transaction and has checked status == 'reviewed'."""
+    project_image.accept(user=user, now=now)
+    project_image.save(update_fields=ProjectImage.ACCEPT_FIELDS)
+    Annotation.objects.filter(project_image=project_image, is_active=True, reviewed=False).update(
+        reviewed=True, reviewed_by=user, reviewed_at=now
+    )
+    ProjectImage.objects.filter(id=project_image.id).update(
+        review_count=F('review_count') + 1,
+        last_review_version=F('last_review_version') + 1
+    )
+    ImageReview.record(project_image, reviewer=user, approved=True)
+
+
+@router.post(
+    "/{project_id}/images/{project_image_id}/accept",
+    summary="Accept a Reviewed Image",
+    description="A reviewer accepts an image its annotator approved; its review is over"
+)
+async def accept_project_image(
+    project_id: UUID,
+    project_image_id: int,
+    project_ctx: ProjectContext = Depends(get_project_context)
+):
+    project_ctx.require_review_permission()
+
+    @sync_to_async
+    def accept(project, user):
+        from django.db import transaction
+        from django.utils import timezone
+
+        with transaction.atomic():
+            try:
+                project_image = ProjectImage.objects.select_for_update().get(
+                    id=project_image_id, project=project, is_active=True
+                )
+            except ProjectImage.DoesNotExist:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project image not found")
+            if project_image.status != 'reviewed':
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "Image already accepted" if project_image.status in ('approved', 'dataset')
+                        else "Only an image its annotator approved can be accepted"
+                    ),
+                )
+            _accept(project_image, user, timezone.now())
+        return project_image
+
+    project_image = await accept(project_ctx.project, project_ctx.user)
+    return {
+        "message": "Image accepted",
+        "project_image_id": str(project_image.id),
+        "status": project_image.status,
+    }
+
+
+class BulkAcceptRequest(BaseModel):
+    image_ids: Optional[List[int]] = Field(None, description="Project image ids to accept")
+    job_id: Optional[int] = Field(None, description="Accept every approved image of this job")
+
+
+@router.post(
+    "/{project_id}/images/bulk-accept",
+    summary="Bulk Accept Reviewed Images",
+    description="Accept the given images, or every annotator-approved image of a job"
+)
+async def bulk_accept_project_images(
+    project_id: UUID,
+    data: BulkAcceptRequest,
+    project_ctx: ProjectContext = Depends(get_project_context)
+):
+    project_ctx.require_review_permission()
+    if not data.image_ids and data.job_id is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Give image_ids or a job_id")
+
+    @sync_to_async
+    def bulk_accept(project, user):
+        from django.db import transaction
+        from django.utils import timezone
+
+        images = ProjectImage.objects.filter(project=project, is_active=True)
+        if data.job_id is not None:
+            from jobs.models import Job
+
+            if not Job.objects.filter(id=data.job_id, project=project, is_active=True).exists():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+            images = images.filter(job_assignments__job_id=data.job_id, job_assignments__is_active=True)
+        if data.image_ids:
+            images = images.filter(id__in=data.image_ids)
+
+        ids = set(images.values_list('id', flat=True))
+        accepted = skipped = failed = 0
+        now = timezone.now()
+        with transaction.atomic():
+            for img in ProjectImage.objects.select_for_update().filter(id__in=ids).order_by('id'):
+                if img.status != 'reviewed':
+                    skipped += 1
+                    continue
+                try:
+                    with transaction.atomic():
+                        _accept(img, user, now)
+                    accepted += 1
+                except Exception:
+                    logger.exception("Accept failed for project image %s", img.id)
+                    failed += 1
+        return {
+            "message": f"{accepted} image{'s' if accepted != 1 else ''} accepted",
+            "accepted": accepted,
+            "skipped": skipped,
+            "failed": failed,
+        }
+
+    return await bulk_accept(project_ctx.project, project_ctx.user)
 
 
 # ============= Bulk Project Image Review (Signal-Safe) =============

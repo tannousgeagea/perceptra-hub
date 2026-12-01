@@ -38,6 +38,14 @@ class JobOut(BaseModel):
     assigned_by_id: Optional[str] = None
     assigned_at: Optional[str] = None
 
+class JobMergeRequest(BaseModel):
+    job_ids: List[int] = Field(..., min_length=2, description="Jobs to merge (at least two)")
+    target_job_id: Optional[int] = Field(
+        None, description="The job the images move into (one of job_ids); default: the oldest"
+    )
+    name: Optional[str] = Field(None, min_length=1, max_length=255, description="New name for the merged job")
+
+
 class JobUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=255)
     description: Optional[str] = None

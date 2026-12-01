@@ -426,7 +426,10 @@ class ProjectImage(models.Model):
         if self.finalized:
             self.status = 'dataset'
         elif self.reviewed:
-            self.status = 'reviewed'
+            # Approved by the annotator ('reviewed'), or also accepted by a
+            # reviewer ('approved', see accept()).
+            if self.status != 'approved':
+                self.status = 'reviewed'
         elif self.status == 'rejected':
             pass
         elif self.annotated:
@@ -569,13 +572,44 @@ class ProjectImage(models.Model):
         })
 
     def resubmit(self, user=None, now=None) -> None:
-        """The annotator fixed a rejected image: back to review."""
+        """The annotator fixed a rejected image: back to the reviewers, as
+        after the annotator's Approve. Callers save 'reviewed' too."""
         from annotations.models import Annotation
 
         has_annotations = Annotation.objects.filter(project_image=self, is_active=True).exists()
         self.annotated = has_annotations
-        self.status = 'annotated' if has_annotations else 'unannotated'
+        self.reviewed = has_annotations
+        self.status = 'reviewed' if has_annotations else 'unannotated'
         self.resolve_rejection(user=user, now=now, how='resubmitted')
+
+    def accept(self, user, now=None) -> None:
+        """
+        A reviewer accepts an image its annotator approved ('reviewed'):
+        its review is over ('approved'). Callers own the transaction and save.
+        """
+        from django.utils import timezone
+
+        now = now or timezone.now()
+        self.reviewed = True
+        self.status = 'approved'
+        self.reviewed_by = user
+        self.reviewed_at = now
+        self.metadata = self.metadata or {}
+        self.metadata['acceptance'] = {
+            'accepted_by': user.username if user else None,
+            'accepted_by_id': user.id if user else None,
+            'accepted_at': now.isoformat(),
+        }
+        self.metadata.setdefault('review_history', []).append({
+            'approved': True,
+            'accepted': True,
+            'reviewed_by': user.username if user else None,
+            'reviewed_at': now.isoformat(),
+            'feedback': None,
+        })
+        self.resolve_rejection(user=user, now=now, how='approved')
+
+    ACCEPT_FIELDS = ['reviewed', 'status', 'reviewed_by', 'reviewed_at', 'metadata', 'updated_at']
 
     def resolve_rejection(self, user=None, now=None, how='approved') -> None:
         """Close an open rejection note (on resubmit or approval)."""

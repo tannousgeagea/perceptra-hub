@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Optional
 from projects.models import ProjectImage
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.core.cache import cache
 from django.utils.timezone import now
 import logging
@@ -147,14 +147,21 @@ def assign_image_to_available_job(
     if existing_assignment:
         return existing_assignment.job
     
-    # Find available jobs with space
+    # Find an auto job with space. Its status is not a filter: jobs.lifecycle
+    # derives it from the images, so a job whose images arrived pre-annotated
+    # is already "in_review" (or "completed" for verified imports) while it
+    # is still filling up. Filtering on status opened a new job per image.
+    # Adding an image re-syncs the job's status (notifications.signals).
     available_jobs = (
         Job.objects
         .filter(
             project=project_image.project,
-            status__in=["unassigned", "assigned"]
+            is_active=True,
+            batch_id__isnull=True,
+            name__startswith="Auto Job",
         )
-        .annotate(current_count=Count("images"))
+        .exclude(status="sliced")
+        .annotate(current_count=Count("images", filter=Q(images__is_active=True)))
         .filter(current_count__lt=max_per_job)
         .order_by("created_at")
     )
