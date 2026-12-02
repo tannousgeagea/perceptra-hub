@@ -201,6 +201,8 @@ APP_VERSION = env("APP_VERSION", "")
 AGENT_IMAGE_TAG = env("AGENT_IMAGE_TAG", "") or APP_VERSION or "latest"
 COMPUTE_AGENT_IMAGE = env("COMPUTE_AGENT_IMAGE", "tannousgeagea/perceptra-agent")
 EDGE_AGENT_IMAGE = env("EDGE_AGENT_IMAGE", "tannousgeagea/perceptra-edge-agent")
+# The inference service that runs next to the edge agent; "<image>:<tag>-gpu" is its NVIDIA variant
+EDGE_INFERENCE_IMAGE = env("EDGE_INFERENCE_IMAGE", "tannousgeagea/perceptra-edge-inference")
 # The address compute agents and edge devices use to reach this server, e.g.
 # "https://malumetrix.example.com" (the console's address works: it forwards /api).
 # Empty: install commands use the address the admin's browser used. BASE_URL and

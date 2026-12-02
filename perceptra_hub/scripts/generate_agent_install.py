@@ -3,6 +3,12 @@ Generate one-liner install command for agents.
 Used by API when registering new agent.
 """
 
+def agent_container_name(agent_id: str) -> str:
+    """e.g. agent_69fc6911b0894485 -> cv-training-agent-69fc6911b0894485"""
+    suffix = agent_id.removeprefix("agent_").replace("_", "-")
+    return f"cv-training-agent-{suffix}" if suffix else "cv-training-agent"
+
+
 def generate_install_command(
     api_url: str,
     agent_key: str,
@@ -22,10 +28,14 @@ def generate_install_command(
     
     # Clean URL
     api_url = api_url.rstrip('/')
-    
+
+    # Name the container and volumes after the agent, so two agents on one machine
+    # neither replace each other nor share datasets/outputs
+    name = agent_container_name(agent_id)
+
     # Docker run command (one-liner)
     docker_run = f"""docker run -d \\
-  --name cv-training-agent \\
+  --name {name} \\
   --gpus {gpu_ids} \\
   --shm-size=8g \\
   --restart unless-stopped \\
@@ -33,8 +43,8 @@ def generate_install_command(
   -e AGENT_KEY="{agent_key}" \\
   -e AGENT_SECRET="{agent_secret}" \\
   -e AGENT_ID="{agent_id}" \\
-  -v agent-datasets:/tmp/agent-work/datasets \\
-  -v agent-outputs:/tmp/agent-work/outputs \\
+  -v {name}-datasets:/tmp/agent-work/datasets \\
+  -v {name}-outputs:/tmp/agent-work/outputs \\
   {image}"""
     
     # Docker Compose
@@ -43,7 +53,7 @@ def generate_install_command(
 services:
   agent:
     image: {image}
-    container_name: cv-training-agent
+    container_name: {name}
     restart: unless-stopped
     # PyTorch dataloader workers share batches through /dev/shm (Docker's 64 MB default isn't enough)
     shm_size: 8gb
@@ -60,12 +70,12 @@ services:
       - AGENT_SECRET={agent_secret}
       - AGENT_ID={agent_id}
     volumes:
-      - agent-datasets:/tmp/agent-work/datasets
-      - agent-outputs:/tmp/agent-work/outputs
+      - {name}-datasets:/tmp/agent-work/datasets
+      - {name}-outputs:/tmp/agent-work/outputs
 
 volumes:
-  agent-datasets:
-  agent-outputs:"""
+  {name}-datasets:
+  {name}-outputs:"""
     
     # Curl install script (downloads and runs)
     curl_script = f"""curl -fsSL {api_url}/api/v1/agents/install-agent.sh | bash -s -- \\

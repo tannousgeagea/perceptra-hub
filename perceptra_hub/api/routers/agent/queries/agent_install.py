@@ -44,6 +44,12 @@ if [ -z "$API_URL" ] || [ -z "$AGENT_KEY" ] || [ -z "$AGENT_SECRET" ]; then
     exit 1
 fi
 
+# One container and volume pair per agent, so several agents can share a machine
+# (agent_69fc... -> cv-training-agent-69fc...)
+SUFFIX="${{AGENT_ID#agent_}}"
+SUFFIX="${{SUFFIX//_/-}}"
+NAME="cv-training-agent${{SUFFIX:+-$SUFFIX}}"
+
 echo -e "${{GREEN}}CV Training Agent Installer${{NC}}"
 echo "================================"
 
@@ -72,17 +78,16 @@ echo -e "${{GREEN}}✓ Docker and NVIDIA support OK${{NC}}"
 echo "Pulling agent image..."
 docker pull "$IMAGE"
 
-# Stop existing agent
-if [ "$(docker ps -q -f name=cv-training-agent)" ]; then
-    echo "Stopping existing agent..."
-    docker stop cv-training-agent
-    docker rm cv-training-agent
+# Replace this agent's earlier container (running or stopped); other agents are left alone
+if [ "$(docker ps -aq -f name=^${{NAME}}$)" ]; then
+    echo "Replacing existing container $NAME..."
+    docker rm -f "$NAME"
 fi
 
 # Run agent
 echo "Starting agent..."
 docker run -d \\
-  --name cv-training-agent \\
+  --name "$NAME" \\
   --gpus all \\
   --shm-size=8g \\
   --restart unless-stopped \\
@@ -90,19 +95,19 @@ docker run -d \\
   -e AGENT_KEY="$AGENT_KEY" \\
   -e AGENT_SECRET="$AGENT_SECRET" \\
   -e AGENT_ID="$AGENT_ID" \\
-  -v agent-datasets:/tmp/agent-work/datasets \\
-  -v agent-outputs:/tmp/agent-work/outputs \\
+  -v "$NAME-datasets":/tmp/agent-work/datasets \\
+  -v "$NAME-outputs":/tmp/agent-work/outputs \\
   "$IMAGE"
 
 echo ""
 echo -e "${{GREEN}}✓ Agent installed and running!${{NC}}"
 echo ""
 echo "Commands:"
-echo "  View logs:    docker logs -f cv-training-agent"
-echo "  Stop agent:   docker stop cv-training-agent"
-echo "  Start agent:  docker start cv-training-agent"
-echo "  Restart:      docker restart cv-training-agent"
-echo "  Remove:       docker stop cv-training-agent && docker rm cv-training-agent"
+echo "  View logs:    docker logs -f $NAME"
+echo "  Stop agent:   docker stop $NAME"
+echo "  Start agent:  docker start $NAME"
+echo "  Restart:      docker restart $NAME"
+echo "  Remove:       docker rm -f $NAME"
 """
 
 @router.get("/install-agent.sh", response_class=PlainTextResponse)

@@ -1,0 +1,41 @@
+# A Fleet device: the edge agent fetches the models, the inference service serves them.
+# Fleet's "Add device" shows this file with your server and one-time code filled in.
+#
+#   MALUMETRIX_URL=https://malumetrix.example.com MALUMETRIX_ENROLL_CODE=K7QM-4XPA-9TWE \
+#   TAG=v0.14.0 docker compose up -d
+#   curl -F file=@frame.jpg http://localhost:8080/v1/infer
+#
+# NVIDIA GPU: use the "-gpu" image and uncomment the `deploy:` block.
+services:
+  edge-agent:
+    image: tannousgeagea/perceptra-edge-agent:${TAG:-latest}
+    restart: unless-stopped
+    volumes:
+      - malumetrix-data:/var/lib/malumetrix
+    environment:
+      MALUMETRIX_URL: ${MALUMETRIX_URL}
+      MALUMETRIX_ENROLL_CODE: ${MALUMETRIX_ENROLL_CODE:-}
+      MALUMETRIX_ACCEPTS: onnx
+      # Hand each new version to the service; it answers once the version serves, or the agent rolls back
+      MALUMETRIX_NOTIFY_URL: http://inference:8080/v1/reload
+      MALUMETRIX_HEALTH_TIMEOUT: "120"
+      # Reachable by the inference service on this compose network only (no port published)
+      MALUMETRIX_LOCAL_API: 0.0.0.0:7070
+
+  inference:
+    image: tannousgeagea/perceptra-edge-inference:${TAG:-latest}
+    restart: unless-stopped
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+    depends_on: [edge-agent]
+    volumes:
+      - malumetrix-data:/var/lib/malumetrix:ro
+    environment:
+      MALUMETRIX_AGENT_URL: http://edge-agent:7070
+    ports:
+      - "8080:8080"
+
+volumes:
+  malumetrix-data:
