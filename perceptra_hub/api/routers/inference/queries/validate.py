@@ -17,6 +17,14 @@ from common_utils.progress.core import track_progress
 
 router = APIRouter()
 
+def _xyxyn(pred: dict):
+    """The box as [x_min, y_min, x_max, y_max] (0–1). The service sends {"bbox": {"x_min": …}}."""
+    box = pred.get("bbox", pred.get("xyxyn"))
+    if isinstance(box, dict):
+        return [box.get("x_min", 0.0), box.get("y_min", 0.0), box.get("x_max", 0.0), box.get("y_max", 0.0)]
+    return box if isinstance(box, list) and len(box) == 4 else None
+
+
 @router.post("/validate-model/{model_version_id}")
 def validate_model(
     model_version_id: int,
@@ -59,7 +67,9 @@ def validate_model(
                 continue
 
             start_time  = time.time()
-            predictions = run_inference(image=image.image_file.name, model_version_id=model_version_id, confidence_threshold=0.01)
+            # The inference service knows models by version_id, not the database id in the URL
+            predictions = run_inference(image=image.image_file.name, model_version_id=str(model_version.version_id),
+                                        confidence_threshold=0.01)
             inference_time = time.time() - start_time
 
             with transaction.atomic():
@@ -76,7 +86,7 @@ def validate_model(
                         class_id=pred["class_id"],
                         class_label=pred["class_label"],
                         confidence=pred["confidence"],
-                        bbox=pred.get("xyxyn"),
+                        bbox=_xyxyn(pred),
                         mask=pred.get("mask"),
                         overlay_type=pred.get("overlay_type", "bbox"),
                     )
