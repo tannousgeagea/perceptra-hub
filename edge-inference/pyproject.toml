@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=65.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "malumetrix-edge-inference"
+version = "0.1.0"
+description = "Serves the models Malumetrix Fleet deploys to a device (ONNX object detection)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = [
+    # Pre/post-processing (letterbox, decoding, NMS). Pinned to a commit: the decoding must not
+    # change under a release. ONNX Runtime itself (CPU or GPU) is chosen by the Dockerfile.
+    "perceptra-inference @ https://github.com/tannousgeagea/perceptra-inference/archive/12ac1d3c502c5d46840d4e84aceb07e607f24e79.tar.gz",
+    "fastapi>=0.104.0",
+    "uvicorn>=0.24.0",
+    "python-multipart>=0.0.6",
+]
+
+[project.scripts]
+malumetrix-infer = "malumetrix_infer.app:main"
+
+[tool.setuptools.packages.find]
+include = ["malumetrix_infer*"]

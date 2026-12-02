@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from typing import Tuple
 
@@ -47,6 +48,21 @@ def _get_ok(url: str, timeout: int) -> bool:
         return False
 
 
+def _reason(e: "urllib.error.HTTPError") -> str:
+    """The service's own explanation (a JSON "detail", or the start of the body), for the Fleet page."""
+    try:
+        raw = e.read(4096).decode("utf-8", "replace")
+    except Exception:
+        return str(e.reason)
+    try:
+        detail = json.loads(raw).get("detail")
+        if detail:
+            return str(detail)[:300]
+    except (ValueError, AttributeError):
+        pass
+    return raw.strip()[:300] or str(e.reason)
+
+
 def hand_over(cfg: Config, info: dict) -> Tuple[bool, str]:
     """Tell the inference service about the model now at info['model_path']."""
     if cfg.reload_command:
@@ -57,9 +73,12 @@ def hand_over(cfg: Config, info: dict) -> Tuple[bool, str]:
         req = urllib.request.Request(cfg.notify_url, data=json.dumps(info).encode(),
                                      headers={"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            # The service may load and test the model before answering: allow the health timeout
+            with urllib.request.urlopen(req, timeout=max(30, cfg.health_timeout_s)) as resp:
                 if not 200 <= resp.status < 300:
                     return False, f"{cfg.notify_url} answered {resp.status}"
+        except urllib.error.HTTPError as e:
+            return False, f"{cfg.notify_url} answered {e.code}: {_reason(e)}"
         except Exception as e:
             return False, f"{cfg.notify_url}: {e}"
     return True, ""
