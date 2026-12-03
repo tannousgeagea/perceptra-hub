@@ -16,6 +16,21 @@ def new_annotation_uid() -> str:
     return str(uuid.uuid4())
 
 
+def ground_truth_q(prefix: str = "") -> models.Q:
+    """
+    Annotations that count as ground truth (exported for training, scored against):
+    drawn by a person, imported as verified, or a model prediction a reviewer
+    approved (approving an image marks its annotations reviewed). Unreviewed
+    predictions never count.
+
+    prefix: the lookup path to the annotation, e.g. "annotations__".
+    """
+    return (
+        models.Q(**{f"{prefix}annotation_source__in": ("manual", "imported")})
+        | models.Q(**{f"{prefix}annotation_source": "prediction", f"{prefix}reviewed": True})
+    )
+
+
 class AnnotationGroup(models.Model):
     project = models.ForeignKey(
         Project, on_delete=models.CASCADE, related_name='annotation_groups'

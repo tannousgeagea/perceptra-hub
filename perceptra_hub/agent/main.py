@@ -226,6 +226,26 @@ class AgentClient:
             logger.error(f'Dataset download failed: {e}')
             return False
 
+    def download_checkpoint(self, model_version_id: str, output_path: Path) -> Optional[Path]:
+        """A previous version's weights (to fine-tune), saved under output_path; None if unavailable."""
+        try:
+            resp = requests.get(
+                f'{self.api_url}/api/v1/agents/models/{model_version_id}/checkpoint',
+                headers=self.headers,
+                stream=True,
+                timeout=300
+            )
+            resp.raise_for_status()
+            path = output_path / 'parent.pt'
+            with open(path, 'wb') as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    f.write(chunk)
+            logger.info(f'Parent weights downloaded ({path.stat().st_size} bytes)')
+            return path
+        except Exception as e:
+            logger.warning(f'Parent weights unavailable, starting from the base model: {e}')
+            return None
+
     def upload_artifact(
         self,
         file_path: Path,
@@ -338,15 +358,21 @@ class JobExecutor:
                     output_path=dataset_dir
                 )
             
+            # Continue from the previous version's weights when the job names one
+            initial_weights = None
+            if job.get('parent_version_id'):
+                initial_weights = self.client.download_checkpoint(job['parent_version_id'], job_work_dir)
+
             # Get trainer
             from training.trainers.factory import get_trainer
-            
+
             trainer = get_trainer(
                 framework=framework,
                 task=task,
                 dataset_path=str(dataset_dir),
                 output_dir=str(job_work_dir),
-                **config
+                **config,
+                **({'initial_weights': str(initial_weights)} if initial_weights else {})
             )
             
             # Setup progress callback

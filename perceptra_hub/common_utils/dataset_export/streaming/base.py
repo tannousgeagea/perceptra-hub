@@ -265,8 +265,10 @@ class BaseStreamingExporter:
         ).select_related('annotation_class')
         
         if not self.config.include_predictions:
-            # ground truth: manual labels and externally verified imports
-            queryset = queryset.filter(annotation_source__in=('manual', 'imported'))
+            # ground truth: manual labels, externally verified imports and
+            # predictions a reviewer approved (field frames, auto-annotation)
+            from annotations.models import ground_truth_q
+            queryset = queryset.filter(ground_truth_q())
         
         return list(queryset)
     

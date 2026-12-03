@@ -3,8 +3,9 @@ What a dataset version contains versus what its export file contains.
 
 A version's total_images / total_annotations / train_count / val_count /
 test_count are written by the exporter and describe the exported file:
-  - only images with ground-truth labels (manual or imported annotations;
-    model predictions too when the export config has include_predictions),
+  - only images with ground-truth labels (manual or imported annotations, or
+    predictions a reviewer approved; any prediction when the export config
+    has include_predictions),
   - plus augmented copies, which count in total_images but in no split.
 
 These helpers work out the version's own numbers next to that, from data
@@ -14,11 +15,8 @@ from datetime import timedelta
 
 from django.db.models import Count, Q, QuerySet
 
+from annotations.models import ground_truth_q
 from projects.models import Version
-
-# Annotation sources the exporter treats as ground truth
-# (common_utils/dataset_export/streaming/base.py get_annotations).
-GROUND_TRUTH_SOURCES = ("manual", "imported")
 
 # Finishing an export saves the version just after setting exported_at, so
 # updated_at is a few milliseconds later; anything beyond this is a change.
@@ -33,9 +31,7 @@ def with_export_breakdown(queryset: QuerySet) -> QuerySet:
         images_with_annotations=Count("version_images", filter=active, distinct=True),
         images_with_labels=Count(
             "version_images",
-            filter=active & Q(
-                version_images__project_image__annotations__annotation_source__in=GROUND_TRUTH_SOURCES
-            ),
+            filter=active & ground_truth_q("version_images__project_image__annotations__"),
             distinct=True,
         ),
     )

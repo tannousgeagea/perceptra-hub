@@ -218,6 +218,10 @@ class AgentManager:
             'dataset_version_id': _str(training_job.training_session.model_version.dataset_version.version_id)
                 if training_job.training_session.model_version.dataset_version else None,
             'storage_profile_id': _str(training_job.training_session.model_version.storage_profile.storage_profile_id),
+            # Fine-tune the parent version (fetched from /agents/models/{id}/checkpoint)
+            # when it has trained weights; else the agent starts from the base model
+            'parent_version_id': _str(parent.version_id) if (parent := training_job.training_session.model_version.parent_version)
+                and parent.checkpoint_key else None,
             'assigned_at': timezone.now().isoformat(),
             'agent_id': _str(agent.agent_id),
         }
@@ -520,7 +524,12 @@ class AgentManager:
                     model_version.status = 'trained'
                     model_version.metrics = final_metrics
                     model_version.save()
-                    
+
+                    # Compare with the production version (and promote if better), like
+                    # platform-trained versions; queued once this transaction commits
+                    from api.tasks.champion_challenger import queue_evaluation
+                    transaction.on_commit(lambda mv=model_version: queue_evaluation(mv))
+
                     logger.info(f"Job {job_id} completed successfully")
                 else:
                     model_version.status = 'failed'
