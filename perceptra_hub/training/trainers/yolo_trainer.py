@@ -144,6 +144,10 @@ class YOLOTrainer(BaseTrainer):
             # Resume from checkpoint
             logger.info(f"Loading checkpoint: {self.config.checkpoint_path}")
             self.model = YOLO(str(self.config.checkpoint_path))
+        elif self.config.initial_weights and self.config.initial_weights.exists():
+            # Fine-tune a previous version (its weights; training starts at epoch 0)
+            logger.info(f"Starting from previous version's weights: {self.config.initial_weights}")
+            self.model = YOLO(str(self.config.initial_weights))
         elif self.pretrained:
             # Load pretrained model
             logger.info(f"Loading pretrained model: {model_name}")

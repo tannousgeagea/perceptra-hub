@@ -20,7 +20,11 @@ class TrainingConfig:
     dataset_path: Path
     output_dir: Path
     checkpoint_path: Optional[Path] = None
-    
+    # Weights to start from (a previous version of the model, for fine-tuning):
+    # only the weights are loaded and training starts at epoch 0. checkpoint_path
+    # is a resume (optimizer state and epoch too, where the trainer supports it).
+    initial_weights: Optional[Path] = None
+
     # Training params
     epochs: int = 100
     batch_size: int = 16
@@ -53,6 +57,8 @@ class TrainingConfig:
         self.output_dir = Path(self.output_dir)
         if self.checkpoint_path:
             self.checkpoint_path = Path(self.checkpoint_path)
+        if self.initial_weights:
+            self.initial_weights = Path(self.initial_weights)
         if self.model_params is None:
             self.model_params = {}
 

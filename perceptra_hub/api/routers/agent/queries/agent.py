@@ -433,6 +433,38 @@ async def download_dataset(
     )
 
 
+@router.get("/models/{model_version_id}/checkpoint")
+async def download_checkpoint(
+    model_version_id: str,
+    agent: Agent = Depends(authenticate_agent_from_header)
+):
+    """A trained version's weights, for a job that fine-tunes it (the job's parent_version_id)."""
+
+    @sync_to_async
+    def _fetch():
+        from ml_models.models import ModelVersion
+        from storage.services import get_storage_adapter_for_profile
+        try:
+            version = ModelVersion.objects.select_related('storage_profile').get(
+                version_id=model_version_id,
+                model__organization=agent.organization,
+            )
+        except ModelVersion.DoesNotExist:
+            raise HTTPException(404, "Model version not found")
+        if not version.checkpoint_key or version.storage_profile is None:
+            raise HTTPException(404, "This version has no trained weights")
+        adapter = get_storage_adapter_for_profile(version.storage_profile)
+        return adapter.download_file(version.checkpoint_key), version.checkpoint_key.rsplit('/', 1)[-1]
+
+    data, filename = await _fetch()
+
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type='application/octet-stream',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'}
+    )
+
+
 @router.post("/artifacts/upload")
 async def upload_artifact(
     key: str = Query(...),

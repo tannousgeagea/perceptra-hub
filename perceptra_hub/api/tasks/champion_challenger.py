@@ -17,6 +17,9 @@ from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
+# Detections below this confidence are left out when scoring (both versions alike)
+SCORE_CONFIDENCE = 0.25
+
 
 @shared_task(
     bind=True,
@@ -51,13 +54,15 @@ def run_champion_challenger_evaluation(self, evaluation_id: str, task_id: str = 
     evaluation.save(update_fields=["status"])
 
     try:
+        # The challenger must be loaded in the inference service to be scored
+        _ensure_deployed(evaluation.challenger)
         challenger_metrics = _evaluate_model_version(evaluation.challenger, evaluation.dataset_version)
 
+        # The champion on the same images (its stored training metrics were measured
+        # on another dataset version, so comparing them would mean nothing)
         champion_metrics = {}
         if evaluation.champion is not None:
-            champion_metrics = _get_or_compute_champion_metrics(
-                evaluation.champion, evaluation.dataset_version
-            )
+            champion_metrics = _evaluate_model_version(evaluation.champion, evaluation.dataset_version)
 
         evaluation.challenger_metrics = challenger_metrics
         evaluation.champion_metrics = champion_metrics
@@ -147,8 +152,11 @@ def _evaluate_model_version(model_version, dataset_version) -> dict:
         split__in=["val", "valid"],
     ).select_related("project_image__image")
 
+    from annotations.models import Annotation, ground_truth_q
+
     tp = fp = fn = 0
-    all_predictions = []
+    scored = failed = 0
+    last_error = None
 
     for vi in val_images:
         image = vi.project_image.image
@@ -162,12 +170,15 @@ def _evaluate_model_version(model_version, dataset_version) -> dict:
             # Need to run inference
             try:
                 preds = run_inference(
-                    image=image.storage_key,
+                    image=image,
                     model_version_id=str(model_version.version_id),
+                    confidence_threshold=SCORE_CONFIDENCE,
                 )
             except Exception as e:
                 logger.warning("Inference failed for image %s: %s", image.id, e)
                 result.delete()
+                failed += 1
+                last_error = e
                 continue
 
             overlays = []
@@ -184,6 +195,7 @@ def _evaluate_model_version(model_version, dataset_version) -> dict:
                     continue
                 overlays.append(PredictionOverlay(
                     prediction_result=result,
+                    class_id=pred.get("class_id"),
                     class_label=pred.get("class_label", ""),
                     confidence=pred.get("confidence", 0.0),
                     bbox=bbox_list,
@@ -191,15 +203,16 @@ def _evaluate_model_version(model_version, dataset_version) -> dict:
             with transaction.atomic():
                 PredictionOverlay.objects.bulk_create(overlays)
 
-        # Compare predictions vs. ground truth annotations
-        from annotations.models import Annotation
+        # Compare predictions vs. ground truth: every box a person drew, imported or
+        # approved (field frames carry reviewed predictions, not manual boxes)
         gt_annotations = Annotation.objects.filter(
+            ground_truth_q(),
             project_image=vi.project_image,
-            annotation_source="manual",
             is_active=True,
             is_deleted=False,
-        )
-        overlays_qs = PredictionOverlay.objects.filter(prediction_result=result)
+        ).select_related("annotation_class")
+        # Results stored by Validate keep boxes down to 0.01: score both versions at one threshold
+        overlays_qs = PredictionOverlay.objects.filter(prediction_result=result, confidence__gte=SCORE_CONFIDENCE)
 
         image_tp, image_fp, image_fn = _match_predictions_to_gt(
             list(overlays_qs), list(gt_annotations)
@@ -207,6 +220,13 @@ def _evaluate_model_version(model_version, dataset_version) -> dict:
         tp += image_tp
         fp += image_fp
         fn += image_fn
+        scored += 1
+
+    if scored == 0 and failed:
+        # Every image failed: a score of 0 would read as "the model is useless"
+        raise RuntimeError(f"Inference failed on all {failed} validation images: {last_error}")
+    if scored == 0:
+        raise RuntimeError("The dataset version has no validation images to compare on")
 
     total_gt = tp + fn
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
@@ -219,36 +239,41 @@ def _evaluate_model_version(model_version, dataset_version) -> dict:
         "recall": round(recall, 4),
         "f1_score": round(f1, 4),
         "total_val_images": val_images.count(),
+        "scored_images": scored,
+        "failed_images": failed,
     }
 
 
-def _get_or_compute_champion_metrics(champion, dataset_version) -> dict:
-    """Return stored metrics if the champion was already validated; otherwise compute."""
-    if champion.metrics:
-        # Prefer stored training metrics as a fast approximation
-        stored = champion.metrics
-        if "f1_score" in stored or "precision" in stored:
-            return stored
-    return _evaluate_model_version(champion, dataset_version)
+def _ensure_deployed(model_version) -> None:
+    """Load a version that isn't in staging or production into the inference service, as staging."""
+    if model_version.deployment_status in ("staging", "production"):
+        return
+    from inferences.orchestrator import InferenceOrchestrator
+    InferenceOrchestrator(model_version).deploy(target_env="staging")
 
 
 def _match_predictions_to_gt(overlays, gt_annotations, iou_threshold: float = 0.5) -> tuple[int, int, int]:
     """
-    Greedy IoU matching between predictions and ground-truth boxes.
-    Returns (tp, fp, fn).
+    Greedy IoU matching between predictions and ground-truth boxes of the same
+    class (a box around the right object with the wrong class is a miss).
+    Most confident predictions match first. Returns (tp, fp, fn).
     """
     if not gt_annotations:
         return 0, len(overlays), 0
     if not overlays:
         return 0, 0, len(gt_annotations)
 
+    def _label(name) -> str:
+        return (name or "").strip().lower()
+
+    gt_labels = [_label(gt.annotation_class.name) for gt in gt_annotations]
     matched_gt = set()
     tp = 0
-    for overlay in overlays:
+    for overlay in sorted(overlays, key=lambda o: o.confidence, reverse=True):
         best_iou = 0.0
         best_gt_idx = -1
         for idx, gt in enumerate(gt_annotations):
-            if idx in matched_gt:
+            if idx in matched_gt or gt_labels[idx] != _label(overlay.class_label):
                 continue
             iou = _bbox_iou(overlay.bbox, gt.data)
             if iou > best_iou:
@@ -300,3 +325,42 @@ def _promote_challenger(evaluation) -> None:
         logger.info("Auto-promoted challenger %s to production", evaluation.challenger.version_id)
     except Exception as e:
         logger.warning("Auto-promotion failed for %s: %s", evaluation.challenger.version_id, e)
+
+
+def queue_evaluation(model_version) -> None:
+    """
+    Queue the champion/challenger comparison for a version that just finished
+    training, whoever trained it (platform worker or GPU agent). Never raises:
+    a failure here must not fail the training that succeeded.
+    """
+    import uuid as _uuid
+    try:
+        from inferences.models import ModelEvaluation
+
+        champion = model_version.model.get_production_version()
+        dataset_version = model_version.dataset_version
+        if dataset_version is None:
+            logger.warning(
+                "No dataset_version on model_version %s — skipping evaluation",
+                model_version.version_id,
+            )
+            return
+
+        evaluation = ModelEvaluation.objects.create(
+            evaluation_id=str(_uuid.uuid4()),
+            challenger=model_version,
+            champion=champion,
+            dataset_version=dataset_version,
+        )
+        run_champion_challenger_evaluation.apply_async(
+            kwargs={"evaluation_id": evaluation.evaluation_id},
+            queue="evaluation",
+            countdown=30,
+        )
+        logger.info(
+            "Champion/challenger evaluation queued: evaluation_id=%s challenger=%s champion=%s",
+            evaluation.evaluation_id, model_version.version_id,
+            champion.version_id if champion else None,
+        )
+    except Exception as e:
+        logger.warning("Failed to trigger champion/challenger evaluation: %s", e)

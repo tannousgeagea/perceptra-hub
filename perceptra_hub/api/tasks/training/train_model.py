@@ -8,6 +8,7 @@ from django.utils import timezone
 import logging
 import traceback
 from pathlib import Path
+from typing import Optional
 from training.trainers.base import TrainingCallbacks
 from training.epochs import publish_status
 from training.cancel import TrainingStopped, is_cancelled
@@ -86,11 +87,13 @@ def train_model_on_platform_gpu(
         output_dir = Path(f"/tmp/training/{job_id}")
         output_dir.mkdir(parents=True, exist_ok=True)
         
-        # 5. Prepare training config
+        # 5. Prepare training config, continuing from the parent version's weights
+        #    when there is one (retraining starts from the production version)
+        parent_checkpoint = download_parent_checkpoint(model_version.parent_version, output_dir)
         training_config = TrainingConfig(
             dataset_path=dataset_path,
             output_dir=output_dir,
-            checkpoint_path=None,  # TODO: Handle parent version
+            initial_weights=parent_checkpoint,
             epochs=config.get('epochs', 100),
             batch_size=config.get('batch_size', 16),
             learning_rate=config.get('learning_rate', 0.001),
@@ -171,7 +174,8 @@ def train_model_on_platform_gpu(
         model_version.save()
 
         # Automatically trigger champion/challenger evaluation
-        _trigger_champion_challenger(model_version)
+        from api.tasks.champion_challenger import queue_evaluation
+        queue_evaluation(model_version)
 
         # 11. Mark training session complete
         training_session.status = 'completed'
@@ -306,21 +310,20 @@ def download_dataset(dataset_version, storage_profile):
     import tempfile
     import os
     import zipfile
-    
-    adapter = get_storage_adapter_for_profile(storage_profile)
-    
+
     # Create temp directory for dataset
     dataset_dir = Path(tempfile.mkdtemp(prefix='dataset_'))
     
-    # Download dataset archive
-    # Assuming dataset is stored as zip at: datasets/{version_id}/data.zip
-    dataset_key = f"datasets/{dataset_version.id}/data.zip"
+    # The exported zip (written by the dataset export, in the version's own storage)
+    if not dataset_version.storage_key or dataset_version.export_status != 'completed':
+        raise ValueError(f"Dataset version {dataset_version.version_name} isn't exported yet")
+    dataset_key = dataset_version.storage_key
+    adapter = get_storage_adapter_for_profile(dataset_version.storage_profile)
     local_zip_path = dataset_dir / 'data.zip'
     
     logger.info(f"Downloading dataset from: {dataset_key}")
     
-    with open(local_zip_path, 'wb') as f:
-        adapter.download_file(dataset_key, f)
+    local_zip_path.write_bytes(adapter.download_file(dataset_key))
     
     # Extract
     logger.info("Extracting dataset")
@@ -332,6 +335,23 @@ def download_dataset(dataset_version, storage_profile):
     
     logger.info(f"Dataset ready at: {dataset_dir}")
     return dataset_dir
+
+
+def download_parent_checkpoint(parent, output_dir: Path) -> Optional[Path]:
+    """The parent version's trained weights as a local file; None to start from the base model."""
+    if parent is None or not parent.checkpoint_key or parent.storage_profile is None:
+        return None
+    from storage.services import get_storage_adapter_for_profile
+
+    try:
+        data = get_storage_adapter_for_profile(parent.storage_profile).download_file(parent.checkpoint_key)
+    except Exception as e:
+        logger.warning(f"Parent checkpoint {parent.checkpoint_key} unavailable, starting from the base model: {e}")
+        return None
+    path = output_dir / f"parent{Path(parent.checkpoint_key).suffix or '.pt'}"
+    path.write_bytes(data)
+    logger.info(f"Continuing from version {parent.version_number}: {parent.checkpoint_key}")
+    return path
 
 
 def upload_checkpoint(checkpoint_path: str, model_version, storage_profile):
@@ -423,42 +443,6 @@ def upload_onnx(onnx_path: Path, model_version, storage_profile):
     
     logger.info(f"Uploaded ONNX model to storage: {storage_key}")
     return storage_key
-
-
-def _trigger_champion_challenger(model_version) -> None:
-    """Fire champion/challenger evaluation after training completes."""
-    import uuid as _uuid
-    try:
-        from inferences.models import ModelEvaluation
-        from api.tasks.champion_challenger import run_champion_challenger_evaluation
-
-        champion = model_version.model.get_production_version()
-        dataset_version = model_version.dataset_version
-        if dataset_version is None:
-            logger.warning(
-                "No dataset_version on model_version %s — skipping evaluation",
-                model_version.version_id,
-            )
-            return
-
-        evaluation = ModelEvaluation.objects.create(
-            evaluation_id=str(_uuid.uuid4()),
-            challenger=model_version,
-            champion=champion,
-            dataset_version=dataset_version,
-        )
-        run_champion_challenger_evaluation.apply_async(
-            kwargs={"evaluation_id": evaluation.evaluation_id},
-            queue="evaluation",
-            countdown=30,
-        )
-        logger.info(
-            "Champion/challenger evaluation queued: evaluation_id=%s challenger=%s champion=%s",
-            evaluation.evaluation_id, model_version.version_id,
-            champion.version_id if champion else None,
-        )
-    except Exception as e:
-        logger.warning("Failed to trigger champion/challenger evaluation: %s", e)
 
 
 def cleanup_temp_files(*paths):

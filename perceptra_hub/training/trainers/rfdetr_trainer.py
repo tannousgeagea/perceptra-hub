@@ -166,6 +166,12 @@ class RFDETRTrainer(BaseTrainer):
                 logger.info(f"Loading resume checkpoint: {self.config.checkpoint_path}")
                 resume = torch.load(self.config.checkpoint_path, map_location='cpu')
                 self.model.load_state_dict(resume['model'])
+            elif self.config.initial_weights and self.config.initial_weights.exists():
+                # Fine-tune a previous version: its weights only, fresh optimizer, epoch 0
+                logger.info(f"Starting from previous version's weights: {self.config.initial_weights}")
+                ckpt = torch.load(self.config.initial_weights, map_location='cpu')
+                self.model.load_state_dict(ckpt.get('model', ckpt))
+                resume = None
             elif self.pretrained_weights:
                 logger.info(f"Loading pretrained weights: {self.pretrained_weights}")
                 ckpt = torch.load(self.pretrained_weights, map_location='cpu')

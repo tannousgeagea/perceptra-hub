@@ -68,7 +68,7 @@ def validate_model(
 
             start_time  = time.time()
             # The inference service knows models by version_id, not the database id in the URL
-            predictions = run_inference(image=image.image_file.name, model_version_id=str(model_version.version_id),
+            predictions = run_inference(image=image, model_version_id=str(model_version.version_id),
                                         confidence_threshold=0.01)
             inference_time = time.time() - start_time
 

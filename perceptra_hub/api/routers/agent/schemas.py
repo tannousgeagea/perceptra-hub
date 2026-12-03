@@ -106,6 +106,8 @@ class PollJobResponse(BaseModel):
     config: Optional[Dict[str, Any]] = None
     dataset_version_id: Optional[str] = None
     storage_profile_id: Optional[str] = None
+    # The version to fine-tune (GET /agents/models/{id}/checkpoint); None = base model
+    parent_version_id: Optional[str] = None
     assigned_at: Optional[str] = None
 
 class RevokeKeyRequest(BaseModel):

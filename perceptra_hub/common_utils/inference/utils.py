@@ -6,17 +6,29 @@ from django.core.files.storage import default_storage
 
 INFERENCE_SERVICE_URL = os.getenv("INFERENCE_SERVICE_URL", os.getenv("REMOTE_INFERENCE_URL", ""))
 
-def run_inference(image:str, model_version_id:str, confidence_threshold:float=0.25):
-    with default_storage.open(image, "rb") as f:
-        files = {
-            "file": f
-        }
+def image_bytes(image) -> bytes:
+    """An images.Image's file, from the storage profile that holds it (local, S3, Azure, …)."""
+    from storage.services import get_storage_adapter_for_profile
+    return get_storage_adapter_for_profile(image.storage_profile).download_file(image.storage_key)
 
-        params = {
-            "confidence_threshold": confidence_threshold,
-        }
-        response = requests.post(f"{INFERENCE_SERVICE_URL}/v1/infer/{model_version_id}", files=files, params=params)
-   
+
+def run_inference(image, model_version_id:str, confidence_threshold:float=0.25):
+    """
+    image: an images.Image (read from its own storage profile) or, for older
+    callers, a path in Django's default storage.
+    """
+    if isinstance(image, str):
+        with default_storage.open(image, "rb") as f:
+            data = f.read()
+    else:
+        data = image_bytes(image)
+
+    params = {
+        "confidence_threshold": confidence_threshold,
+    }
+    response = requests.post(f"{INFERENCE_SERVICE_URL}/v1/infer/{model_version_id}", files={"file": ("image", data)},
+                             params=params, timeout=60)
+
     if response.status_code != 200:
         raise HTTPException(status_code=500, detail=f"Error in inference service: {response.text}")
 

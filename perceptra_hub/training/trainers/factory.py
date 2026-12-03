@@ -284,7 +284,7 @@ def get_trainer(
     training_config_fields = {
         'epochs', 'batch_size', 'learning_rate', 'image_size',
         'device', 'workers', 'optimizer', 'weight_decay', 'momentum',
-        'scheduler', 'patience', 'augmentation', 'checkpoint_path'
+        'scheduler', 'patience', 'augmentation', 'checkpoint_path', 'initial_weights'
     }
     
     for key, value in kwargs.items():
