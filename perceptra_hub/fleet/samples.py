@@ -24,6 +24,7 @@ from typing import Optional
 from django.utils import timezone
 
 from fleet import artifacts
+from fleet.field_test import in_field_test
 from fleet.models import Device, DeviceModel, FieldSample, SamplingPolicy
 
 logger = logging.getLogger(__name__)
@@ -294,5 +295,7 @@ def serialize(s: FieldSample, *, thumbnail: bool = True) -> dict:
         "image_id": s.image.image_id if s.image_id else None,
         "project_image_id": s.project_image_id,
         "reviewed": bool(pi and (pi.reviewed or pi.status in REVIEWED_STATUSES)),
+        # Held out of training, to compare versions on (fleet/field_test.py)
+        "field_test": in_field_test(s.sample_id),
         "thumbnail_url": url,
     }

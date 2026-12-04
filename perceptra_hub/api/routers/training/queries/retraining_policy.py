@@ -21,13 +21,15 @@ from training.models import RetrainingPolicy
 router = APIRouter()
 
 # RetrainingPolicy.TRIGGER_CHOICES; "alert" = an unacknowledged critical
-# monitoring alert on the model (see training/retraining_service.py).
-TriggerType = Literal["annotation_count", "correction_rate", "time_elapsed", "combined", "alert"]
+# monitoring alert on the model, "field_frames" = every N reviewed field frames
+# the model hasn't trained on (see training/retraining_service.py).
+TriggerType = Literal["annotation_count", "correction_rate", "time_elapsed", "combined", "alert", "field_frames"]
 
 
 class RetrainingPolicyCreate(BaseModel):
     trigger_type: TriggerType = "annotation_count"
     min_new_annotations: int = Field(default=100, ge=1)
+    min_new_field_frames: int = Field(default=50, ge=1)
     min_correction_rate: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     max_days_since_training: Optional[int] = Field(default=None, ge=1)
     lookback_days: int = Field(default=30, ge=1)
@@ -40,6 +42,7 @@ class RetrainingPolicyCreate(BaseModel):
 class RetrainingPolicyUpdate(BaseModel):
     trigger_type: Optional[TriggerType] = None
     min_new_annotations: Optional[int] = Field(default=None, ge=1)
+    min_new_field_frames: Optional[int] = Field(default=None, ge=1)
     min_correction_rate: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     max_days_since_training: Optional[int] = Field(default=None, ge=1)
     lookback_days: Optional[int] = Field(default=None, ge=1)
@@ -69,6 +72,7 @@ def _policy_to_dict(p: RetrainingPolicy) -> dict:
         "is_active": p.is_active,
         "trigger_type": p.trigger_type,
         "min_new_annotations": p.min_new_annotations,
+        "min_new_field_frames": p.min_new_field_frames,
         "min_correction_rate": p.min_correction_rate,
         "max_days_since_training": p.max_days_since_training,
         "lookback_days": p.lookback_days,
@@ -101,6 +105,7 @@ def create_policy(model_id: str, body: RetrainingPolicyCreate, ctx: RequestConte
         model=model,
         trigger_type=body.trigger_type,
         min_new_annotations=body.min_new_annotations,
+        min_new_field_frames=body.min_new_field_frames,
         min_correction_rate=body.min_correction_rate,
         max_days_since_training=body.max_days_since_training,
         lookback_days=body.lookback_days,

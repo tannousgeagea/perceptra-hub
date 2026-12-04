@@ -5,8 +5,11 @@ Runs automatically after every training job completes:
   1. Deploys the challenger (new version) to 'staging'
   2. Validates it against the val split of its dataset version
   3. Computes EvaluationReport metrics (reuses evaluation/pipeline.py dataclasses)
-  4. Compares against the champion (current production version)
-  5. Emits a recommendation and optionally auto-promotes
+  4. Compares against the champion (current production version), scored on the
+     same images, and on the field test set too once the model has one
+     (fleet/field_test.py)
+  5. Emits a recommendation with its reason; auto-promotes only when better on
+     both (a person decides otherwise)
 """
 
 import logging
@@ -75,17 +78,11 @@ def run_champion_challenger_evaluation(self, evaluation_id: str, task_id: str = 
         delta = challenger_score - champion_score
         evaluation.improvement_delta = delta
 
-        # Recommendation
-        if evaluation.champion is None:
-            # No previous production version — always promote
-            recommendation = "promote"
-        elif delta >= evaluation.auto_promote_threshold:
-            recommendation = "promote"
-        elif delta < -0.01:
-            recommendation = "keep_champion"
-        else:
-            recommendation = "inconclusive"
+        # The field test set: frames from the devices that neither version trained on
+        field = _score_field(evaluation)
+        evaluation.field_delta = field["delta"]
 
+        recommendation, evaluation.decision_reason = _decide(evaluation, delta, field)
         evaluation.recommendation = recommendation
 
         if task_id:
@@ -97,7 +94,9 @@ def run_champion_challenger_evaluation(self, evaluation_id: str, task_id: str = 
 
         # Auto-promote if recommended
         if recommendation == "promote":
-            _promote_challenger(evaluation)
+            error = _promote_challenger(evaluation)
+            if error:
+                evaluation.decision_reason = f"{evaluation.decision_reason} Promoting it failed: {error}"[:500]
 
         evaluation.status = "completed"
         evaluation.completed_at = timezone.now()
@@ -135,22 +134,26 @@ def run_champion_challenger_evaluation(self, evaluation_id: str, task_id: str = 
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _evaluate_model_version(model_version, dataset_version) -> dict:
+def _evaluate_model_version(model_version, dataset_version, project_images=None, label: str = "validation") -> dict:
     """
-    Run inference on val-split images and compute metrics.
+    Run inference and compute metrics on the dataset version's val split, or on
+    `project_images` (the field test set) when given.
 
-    Reuses the stored PredictionImageResult records if they exist,
-    otherwise calls run_inference() to generate them.
+    Reuses the stored PredictionImageResult records if they exist (kept under
+    the evaluation's dataset version), otherwise calls run_inference().
     """
     from inferences.models import PredictionImageResult, PredictionOverlay
     from projects.models import VersionImage
     from common_utils.inference.utils import run_inference
     from django.db import transaction
 
-    val_images = VersionImage.objects.filter(
-        version=dataset_version,
-        split__in=["val", "valid"],
-    ).select_related("project_image__image")
+    if project_images is None:
+        project_images = [
+            vi.project_image for vi in VersionImage.objects.filter(
+                version=dataset_version,
+                split__in=["val", "valid"],
+            ).select_related("project_image__image")
+        ]
 
     from annotations.models import Annotation, ground_truth_q
 
@@ -158,8 +161,8 @@ def _evaluate_model_version(model_version, dataset_version) -> dict:
     scored = failed = 0
     last_error = None
 
-    for vi in val_images:
-        image = vi.project_image.image
+    for project_image in project_images:
+        image = project_image.image
         result, created = PredictionImageResult.objects.get_or_create(
             model_version=model_version,
             dataset_version=dataset_version,
@@ -207,7 +210,7 @@ def _evaluate_model_version(model_version, dataset_version) -> dict:
         # approved (field frames carry reviewed predictions, not manual boxes)
         gt_annotations = Annotation.objects.filter(
             ground_truth_q(),
-            project_image=vi.project_image,
+            project_image=project_image,
             is_active=True,
             is_deleted=False,
         ).select_related("annotation_class")
@@ -224,9 +227,9 @@ def _evaluate_model_version(model_version, dataset_version) -> dict:
 
     if scored == 0 and failed:
         # Every image failed: a score of 0 would read as "the model is useless"
-        raise RuntimeError(f"Inference failed on all {failed} validation images: {last_error}")
+        raise RuntimeError(f"Inference failed on all {failed} {label} images: {last_error}")
     if scored == 0:
-        raise RuntimeError("The dataset version has no validation images to compare on")
+        raise RuntimeError(f"There are no {label} images to compare on")
 
     total_gt = tp + fn
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
@@ -238,7 +241,7 @@ def _evaluate_model_version(model_version, dataset_version) -> dict:
         "precision": round(precision, 4),
         "recall": round(recall, 4),
         "f1_score": round(f1, 4),
-        "total_val_images": val_images.count(),
+        "total_images": len(project_images),
         "scored_images": scored,
         "failed_images": failed,
     }
@@ -314,8 +317,76 @@ def _bbox_iou(pred_bbox, gt_bbox) -> float:
         return 0.0
 
 
-def _promote_challenger(evaluation) -> None:
-    """Deploy challenger to production and retire champion."""
+def _score_field(evaluation) -> dict:
+    """
+    Both versions on the model's field test set, when it has enough reviewed
+    frames. Fills the evaluation's field metrics; returns the delta (None when
+    there is no field test set yet) and the counts for the decision's wording.
+    """
+    from fleet import field_test
+
+    challenger, champion = evaluation.challenger, evaluation.champion
+    images, skipped = field_test.test_images(challenger.model, [challenger, champion])
+    out = {"delta": None, "images": len(images), "skipped": skipped, "min_images": field_test.MIN_IMAGES}
+    if len(images) < field_test.MIN_IMAGES:
+        return out
+
+    extra = {"skipped_trained_on": skipped}
+    evaluation.challenger_field_metrics = {
+        **_evaluate_model_version(challenger, evaluation.dataset_version, images, "field test"), **extra}
+    if champion is not None:
+        evaluation.champion_field_metrics = {
+            **_evaluate_model_version(champion, evaluation.dataset_version, images, "field test"), **extra}
+        primary = evaluation.primary_metric
+        out["delta"] = (evaluation.challenger_field_metrics.get(primary) or 0.0) \
+            - (evaluation.champion_field_metrics.get(primary) or 0.0)
+    return out
+
+
+def _decide(evaluation, val_delta: float, field: dict) -> tuple:
+    """
+    (recommendation, reason). Promoted automatically only when better on the
+    validation images and, once the model has one, on the field test set too;
+    worse with nothing better keeps production; anything else a person decides.
+    """
+    if evaluation.champion is None:
+        return "promote", "First version: nothing in production to compare it with."
+
+    threshold = evaluation.auto_promote_threshold
+    deltas = {"validation": val_delta}
+    if field["delta"] is not None:
+        deltas["the field test set"] = field["delta"]
+
+    def part(name, d):
+        points = f"{d * 100:+.1f} F1 points"
+        if d >= threshold:
+            return f"better on {name} ({points})"
+        if d < -0.01:
+            return f"worse on {name} ({points})"
+        return f"about the same on {name} ({points}, needs {threshold * 100:+.1f})"
+
+    better = [d >= threshold for d in deltas.values()]
+    worse = [d < -0.01 for d in deltas.values()]
+    if all(better):
+        recommendation, outcome = "promote", "promoted automatically."
+    elif any(worse) and not any(better):
+        recommendation, outcome = "keep_champion", "production stays as it is."
+    else:
+        recommendation, outcome = "inconclusive", "a person decides."
+
+    reason = "; ".join(part(n, d) for n, d in deltas.items())
+    reason = f"{reason[0].upper()}{reason[1:]}: {outcome}"
+    if field["delta"] is None:
+        reason += (f" No field test set yet ({field['images']} of {field['min_images']} reviewed"
+                   f" held-out field frames), so validation decided.")
+    if field["skipped"]:
+        n = field["skipped"]
+        reason += f" Left out of the field test set: {n} frame{'s' if n != 1 else ''} a version trained on."
+    return recommendation, reason[:500]
+
+
+def _promote_challenger(evaluation) -> str:
+    """Deploy challenger to production and retire champion. Returns the error, if any."""
     from inferences.orchestrator import InferenceOrchestrator
 
     try:
@@ -323,8 +394,10 @@ def _promote_challenger(evaluation) -> None:
         orchestrator.deploy(target_env="production")
         evaluation.auto_promoted = True
         logger.info("Auto-promoted challenger %s to production", evaluation.challenger.version_id)
+        return ""
     except Exception as e:
         logger.warning("Auto-promotion failed for %s: %s", evaluation.challenger.version_id, e)
+        return str(e)
 
 
 def queue_evaluation(model_version) -> None:

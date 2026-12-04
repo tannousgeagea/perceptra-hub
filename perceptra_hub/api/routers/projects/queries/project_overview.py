@@ -5,7 +5,7 @@ One project's pipeline at a glance, for the console's Overview page.
 
 Counts what already exists at each stage of the loop: data -> annotation ->
 review -> dataset versions -> training -> evaluation -> deployment ->
-monitoring. Read-only; anyone who can open the project may call it. The
+field (frames devices send back, which feed the next round) -> monitoring. Read-only; anyone who can open the project may call it. The
 console decides which next actions to offer (it knows the caller's
 permissions); this only reports the state.
 """
@@ -209,8 +209,18 @@ def _fleet(project) -> Dict[str, Any]:
     from fleet import services
     from fleet.models import DeviceModel, Rollout
 
+    from ml_models.models import ModelVersion
+
     now = timezone.now()
+    active = Rollout.objects.filter(model__project=project, model__is_deleted=False, status__in=services.ACTIVE)
+    rolling = set(active.values_list("model_id", flat=True))
+    production = {v.model_id: v for v in ModelVersion.objects.filter(
+        model__project=project, model__is_deleted=False, is_deleted=False, deployment_status="production",
+    ).select_related("model")}
+
     devices, behind, unreachable = set(), set(), set()
+    # Per model: devices that run it but aren't asked to run its production version (and no rollout is on the way)
+    not_sent: Dict[int, int] = {}
     for dm in (DeviceModel.objects.filter(model__project=project, model__is_deleted=False, device__revoked_at__isnull=True)
                .select_related("device")):
         devices.add(dm.device_id)
@@ -218,8 +228,13 @@ def _fleet(project) -> Dict[str, Any]:
             behind.add(dm.device_id)
         if services.device_status(dm.device, now) in ("offline", "stale"):
             unreachable.add(dm.device_id)
+        prod = production.get(dm.model_id)
+        runs = dm.desired_version_id or dm.reported_version_id
+        if prod and runs and dm.desired_version_id != prod.id and dm.model_id not in rolling:
+            not_sent[dm.model_id] = not_sent.get(dm.model_id, 0) + 1
 
-    active = Rollout.objects.filter(model__project=project, model__is_deleted=False, status__in=services.ACTIVE)
+    first = max(not_sent, key=not_sent.get) if not_sent else None
+
     paused = active.filter(status=Rollout.Status.PAUSED)
     watch = (paused.order_by("-created_at").first() or active.order_by("-created_at").first())
     return {
@@ -228,6 +243,11 @@ def _fleet(project) -> Dict[str, Any]:
         "unreachable": len(unreachable),
         "active_rollouts": active.count(),
         "paused_rollouts": paused.count(),
+        # A version promoted to production that devices running the model haven't been sent yet
+        "production_not_on_devices": None if first is None else {
+            **_version_ref(production[first]),
+            "devices": not_sent[first],
+        },
         "rollout": None if watch is None else {
             "rollout_id": str(watch.rollout_id),
             "status": watch.status,
@@ -239,6 +259,43 @@ def _fleet(project) -> Dict[str, Any]:
             "version_name": _version_name(watch.previous_version if watch.is_rollback and watch.previous_version else watch.version),
             "progress": services.rollout_counts(watch, now),
         },
+    }
+
+
+def _field(project) -> Optional[Dict[str, Any]]:
+    """
+    The loop back from the devices: frames they sent, how many wait for review,
+    and how close the next retrain from them is. For one model: the one with an
+    active "every N field frames" policy, else the one with the most frames.
+    None until a device sent a frame or such a policy exists.
+    """
+    from fleet import field_test
+    from fleet.models import FieldSample
+    from ml_models.models import Model
+    from training.models import RetrainingPolicy
+
+    week_ago = timezone.now() - timedelta(days=7)
+    frames = FieldSample.objects.filter(status=FieldSample.Status.REGISTERED, project_image__isnull=False,
+                                        model__project=project, model__is_deleted=False)
+    per_model = dict(frames.values_list("model_id").annotate(n=Count("id")).values_list("model_id", "n"))
+    policies = dict(RetrainingPolicy.objects.filter(model__project=project, model__is_deleted=False,
+                                                    trigger_type="field_frames")
+                    .values_list("model_id").annotate(n=Count("id", filter=Q(is_active=True)))
+                    .values_list("model_id", "n"))
+    ids = set(per_model) | set(policies)
+    if not ids:
+        return None
+    pick = max(ids, key=lambda mid: (policies.get(mid, 0) > 0, per_model.get(mid, 0)))
+    model = Model.objects.get(pk=pick)
+    mine = frames.filter(model=model)
+    return {
+        "model_id": model.model_id,
+        "model_name": model.name,
+        "frames": per_model.get(pick, 0),
+        "frames_7d": mine.filter(captured_at__gte=week_ago).count(),
+        # Same rule as the Review stage: annotated (the device's predictions) and waiting for a person
+        "to_review": mine.filter(project_image__status="annotated", project_image__is_active=True).count(),
+        **field_test.progress(model),
     }
 
 
@@ -281,6 +338,7 @@ def build_overview(project) -> Dict[str, Any]:
         "training": _training(project),
         **_models_and_deployment(project),
         "fleet": _fleet(project),
+        "field": _field(project),
         "monitoring": _monitoring(project),
     }
 

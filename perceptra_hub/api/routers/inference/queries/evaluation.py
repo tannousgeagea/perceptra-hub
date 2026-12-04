@@ -26,8 +26,15 @@ class EvaluationSummary(BaseModel):
     challenger_metrics: dict
     champion_metrics: dict
     improvement_delta: Optional[float]
+    challenger_field_metrics: dict = {}
+    champion_field_metrics: dict = {}
+    field_delta: Optional[float] = None
     recommendation: Optional[str]
+    decision_reason: str = ""
+    error_message: Optional[str] = None
     auto_promoted: bool
+    # Whether the challenger is in production now (promoted later by hand counts too)
+    challenger_in_production: bool = False
     created_at: str
     completed_at: Optional[str]
 
@@ -41,8 +48,14 @@ def _to_summary(ev: ModelEvaluation) -> EvaluationSummary:
         challenger_metrics=ev.challenger_metrics or {},
         champion_metrics=ev.champion_metrics or {},
         improvement_delta=ev.improvement_delta,
+        challenger_field_metrics=ev.challenger_field_metrics or {},
+        champion_field_metrics=ev.champion_field_metrics or {},
+        field_delta=ev.field_delta,
         recommendation=ev.recommendation,
+        decision_reason=ev.decision_reason or "",
+        error_message=ev.error_message,
         auto_promoted=ev.auto_promoted,
+        challenger_in_production=ev.challenger.deployment_status == "production",
         created_at=ev.created_at.isoformat(),
         completed_at=ev.completed_at.isoformat() if ev.completed_at else None,
     )

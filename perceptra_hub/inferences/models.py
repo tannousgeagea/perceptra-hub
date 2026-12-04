@@ -153,6 +153,19 @@ class ModelEvaluation(models.Model):
     )
     auto_promoted = models.BooleanField(default=False)
 
+    # Both versions on the field test set (held-out frames from the devices); empty
+    # when the model has too few reviewed ones yet
+    challenger_field_metrics = models.JSONField(default=dict, blank=True)
+    champion_field_metrics = models.JSONField(default=dict, blank=True)
+    field_delta = models.FloatField(
+        null=True, blank=True,
+        help_text="challenger - champion on the field test set (None = no field test set yet)"
+    )
+    decision_reason = models.CharField(
+        max_length=500, blank=True, default='',
+        help_text="Why it was promoted, or why a person has to decide"
+    )
+
     triggered_by = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
     )

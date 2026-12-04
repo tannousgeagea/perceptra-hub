@@ -74,6 +74,11 @@ class RetrainingService:
                 triggered = True
                 reason = "critical_monitoring_alert"
 
+        if not triggered and policy.trigger_type == "field_frames":
+            if self._check_field_frames(policy):
+                triggered = True
+                reason = "reviewed_field_frames_reached"
+
         if not triggered:
             return None
 
@@ -165,6 +170,18 @@ class RetrainingService:
         logger.debug("Policy %s: critical alert since %s: %s", policy.policy_id, since, found)
         return found
 
+    def _check_field_frames(self, policy: RetrainingPolicy) -> bool:
+        """
+        Enough reviewed field frames that the newest version's dataset doesn't
+        have (held-out field test frames don't count; a run in progress has them).
+        """
+        from fleet.field_test import new_training_frames
+
+        frames = new_training_frames(policy.model)
+        logger.debug("Policy %s: new reviewed field frames=%d every=%d",
+                     policy.policy_id, frames["new"], policy.min_new_field_frames)
+        return frames["new"] >= policy.min_new_field_frames
+
     # ------------------------------------------------------------------
     # Trigger action
     # ------------------------------------------------------------------
@@ -190,7 +207,9 @@ class RetrainingService:
 
         # 1. The dataset: a fresh, exported snapshot of the reviewed images, or the one
         #    already in use. Training (platform worker or agent) needs the exported zip.
-        if policy.auto_create_dataset_version:
+        # A field-frames policy always needs a new snapshot: the old dataset hasn't got
+        # the new frames, so it would retrain on the same data and fire again forever.
+        if policy.auto_create_dataset_version or policy.trigger_type == "field_frames":
             dataset_version = self._build_dataset(project, reason, now)
         else:
             dataset_version = self._existing_dataset(project, parent)
@@ -288,12 +307,17 @@ class RetrainingService:
             logger.warning("Project %s: no default storage profile to export a dataset to", project.id)
             return None
 
-        image_ids = list(
-            ProjectImage.objects.filter(project=project, is_active=True)
+        from fleet.field_test import held_out_ids
+
+        # Field frames held out to compare versions on never go into training
+        held_out = held_out_ids(project)
+        image_ids = [
+            pid for pid in ProjectImage.objects.filter(project=project, is_active=True)
             .filter(Q(reviewed=True) | Q(finalized=True))
             .exclude(status="rejected")
             .values_list("id", flat=True)
-        )
+            if pid not in held_out
+        ]
         if not image_ids:
             return None
 
