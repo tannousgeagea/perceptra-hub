@@ -368,5 +368,7 @@ def model_field(model, days: int = 14, now=None) -> dict:
             "daily": daily,
         })
     places.sort(key=lambda p: -(p["recent"]["inferences"] or 0))
+    from fleet.field_test import progress as loop_progress
     return {"model_id": model.model_id, "model_name": model.name, "days": days, "recent_hours": RECENT_HOURS,
-            "baseline_hours": BASELINE_HOURS, "min_inferences": MIN_INFERENCES, "places": places}
+            "baseline_hours": BASELINE_HOURS, "min_inferences": MIN_INFERENCES, "places": places,
+            **loop_progress(model, now)}  # field_test, training_frames, policy

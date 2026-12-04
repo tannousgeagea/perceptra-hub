@@ -330,6 +330,8 @@ class RetrainingPolicy(models.Model):
         ('combined', 'Combined Conditions'),
         # An unacknowledged critical monitoring alert on the model since the last run.
         ('alert', 'Monitoring Alert'),
+        # Enough reviewed field frames the model hasn't trained on yet (fleet/field_test.py)
+        ('field_frames', 'Reviewed Field Frames'),
     ]
 
     policy_id = models.CharField(
@@ -350,6 +352,11 @@ class RetrainingPolicy(models.Model):
     min_new_annotations = models.PositiveIntegerField(
         default=100,
         help_text=_('Retrain when this many new reviewed annotations accumulate')
+    )
+    min_new_field_frames = models.PositiveIntegerField(
+        default=50,
+        help_text=_('Retrain every this many reviewed field frames the model has not trained on '
+                    '(held-out field test frames do not count)')
     )
     min_correction_rate = models.FloatField(
         null=True, blank=True,
