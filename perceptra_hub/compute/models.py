@@ -485,19 +485,42 @@ class AgentAPIKey(models.Model):
 
 class InferenceJob(models.Model):
     """
-    Inference job dispatched to an on-premise agent.
-    The agent downloads the ONNX model, runs local inference, and posts predictions back.
+    One version run on a set of the project's images, wherever the organization's
+    compute is (an on-premise agent, the platform's workers, later a cluster or a
+    cloud service), picked through compute profiles like training.
+
+    An executor claims the job (the claim lapses unless renewed), uploads
+    predictions in chunks (InferencePrediction, one row per image, so a resent
+    chunk is harmless) and completes it. A lapsed claim puts the job back in the
+    queue; a retry skips images that already have predictions. The hub, not the
+    executor, turns predictions into scores or annotations.
     """
     STATUS_CHOICES = [
-        ('pending', 'Pending'),
+        ('pending', 'Waiting for an executor'),
         ('running', 'Running'),
         ('completed', 'Completed'),
         ('failed', 'Failed'),
+        ('cancelled', 'Cancelled'),
     ]
+    PURPOSE_CHOICES = [
+        ('evaluation', 'Evaluation'),        # scored against ground truth (champion/challenger)
+        ('auto_annotate', 'Auto-annotate'),  # predictions become annotations
+        ('validate', 'Validate'),            # predictions kept for the evaluation dashboards
+        ('test', 'Test'),                    # a person looks at the predictions
+    ]
+    MAX_ATTEMPTS = 3
 
     job_id = models.CharField(max_length=255, unique=True)
     organization = models.ForeignKey(
         Organization, on_delete=models.CASCADE, related_name='inference_jobs'
+    )
+    purpose = models.CharField(max_length=20, choices=PURPOSE_CHOICES, default='test', db_index=True)
+    compute_profile = models.ForeignKey(
+        ComputeProfile, on_delete=models.SET_NULL, null=True, blank=True, related_name='inference_jobs'
+    )
+    provider = models.ForeignKey(
+        ComputeProvider, on_delete=models.SET_NULL, null=True, blank=True, related_name='inference_jobs',
+        help_text=_('Where the job runs: an agent, the platform workers, …')
     )
     agent = models.ForeignKey(
         Agent, on_delete=models.SET_NULL, null=True, blank=True, related_name='inference_jobs'
@@ -508,15 +531,34 @@ class InferenceJob(models.Model):
     project = models.ForeignKey(
         'projects.Project', on_delete=models.CASCADE, related_name='inference_jobs'
     )
-    image_ids = models.JSONField(default=list)
+    image_ids = models.JSONField(default=list, help_text=_('ProjectImage ids to run on'))
     confidence_threshold = models.FloatField(default=0.25)
-    onnx_presigned_url = models.TextField(blank=True)
-    onnx_url_expires_at = models.DateTimeField(null=True, blank=True)
+    options = models.JSONField(
+        default=dict, blank=True,
+        help_text=_('Other prediction options: iou_threshold, max_detections')
+    )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending', db_index=True)
+    total_images = models.PositiveIntegerField(default=0)
+    done_images = models.PositiveIntegerField(default=0)
+    lease_expires_at = models.DateTimeField(
+        null=True, blank=True, db_index=True,
+        help_text=_('The claim lapses at this time unless the executor renews it')
+    )
+    attempts = models.PositiveSmallIntegerField(default=0)
+    runtime = models.JSONField(
+        default=dict, blank=True,
+        help_text=_('What ran it: library version, hardware, onnxruntime providers')
+    )
     result_summary = models.JSONField(
         default=dict, blank=True,
-        help_text=_('Counts of annotations created per class after completion')
+        help_text=_('What the job produced: predictions, annotations created, failed images')
     )
+    # Evaluation jobs: which comparison, which version's side, which image set
+    evaluation = models.ForeignKey(
+        'inferences.ModelEvaluation', on_delete=models.CASCADE, null=True, blank=True, related_name='inference_jobs'
+    )
+    evaluation_role = models.CharField(max_length=12, blank=True, default='', help_text=_('challenger or champion'))
+    image_set = models.CharField(max_length=12, blank=True, default='', help_text=_('validation or field'))
     error_message = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     started_at = models.DateTimeField(null=True, blank=True)
@@ -534,3 +576,21 @@ class InferenceJob(models.Model):
 
     def __str__(self):
         return f"InferenceJob {self.job_id[:8]} status={self.status}"
+
+
+class InferencePrediction(models.Model):
+    """One image's predictions in one inference job (resending the same image replaces it)."""
+    job = models.ForeignKey(InferenceJob, on_delete=models.CASCADE, related_name='predictions')
+    project_image = models.ForeignKey('projects.ProjectImage', on_delete=models.CASCADE, related_name='+')
+    predictions = models.JSONField(
+        default=list, blank=True,
+        help_text=_('[{class_id, class_name, confidence, bbox: [x1, y1, x2, y2] normalised 0-1}]')
+    )
+    error = models.CharField(max_length=500, blank=True, default='', help_text=_('Why this image has no predictions'))
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'inference_prediction'
+        constraints = [
+            models.UniqueConstraint(fields=['job', 'project_image'], name='inference_prediction_unique'),
+        ]

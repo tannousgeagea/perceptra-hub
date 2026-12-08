@@ -1,9 +1,12 @@
 """
-Inference deployment orchestrator.
+Inference deployment orchestrator: promotes a trained ModelVersion to staging
+or production in the model registry, and records it (InferenceDeployment).
 
-Mirrors training/orchestrator.py: manages the lifecycle of deploying
-a trained ModelVersion to the perceptra-inference service so it can
-serve predictions.
+Production is a status, not a server: devices and servers get the version
+through Fleet ("Deploy to devices"); comparisons and auto-annotation run as
+inference jobs (inferences/jobs.py). Only when a hosted inference service is
+configured (INFERENCE_SERVICE_URL) is the version also loaded into it, and
+that is best effort: it never blocks a promotion.
 """
 
 import logging
@@ -21,14 +24,13 @@ logger = logging.getLogger(__name__)
 
 class InferenceOrchestrator:
     """
-    Orchestrates deployment of a ModelVersion to the inference service.
+    Promotes a ModelVersion in the registry.
 
     Responsibilities:
-    - Validate the model artifact exists in storage
-    - Generate a presigned download URL for the ONNX artifact
-    - Call the inference service /v1/models/load endpoint
-    - Update ModelVersion.deployment_status
+    - Validate the version is trained
+    - Update ModelVersion.deployment_status (retiring the previous production one)
     - Record InferenceDeployment audit entry
+    - Load it into the hosted inference service, when one is configured (best effort)
     """
 
     def __init__(self, model_version: ModelVersion) -> None:
@@ -46,41 +48,29 @@ class InferenceOrchestrator:
         class_names: Optional[list[str]] = None,
     ) -> "InferenceDeployment":
         """
-        Deploy model_version to the inference service.
+        Promote model_version to `target_env` in the registry.
 
         Steps:
-        1. Validate model is trained and has an ONNX artifact
-        2. Generate presigned URL for onnx_model_key
-        3. POST /v1/models/load to the inference service
-        4. Update ModelVersion.deployment_status
-        5. If target_env == 'production': retire previous production version
-        6. Record InferenceDeployment
+        1. Validate the version is trained
+        2. Update ModelVersion.deployment_status
+        3. If target_env == 'production': retire previous production version
+        4. Record InferenceDeployment
+        5. With a hosted inference service configured: load it there (best effort)
 
         Returns:
             InferenceDeployment record
 
         Raises:
             ValueError: model not ready for deployment
-            RuntimeError: inference service unreachable or rejected the model
         """
         from inferences.models import InferenceDeployment
 
         self._validate_for_deployment()
 
-        storage_url = self._get_onnx_presigned_url()
-        if class_names is None:
-            class_names = self._get_class_names()
-
-        task = self._get_task_name()
         inference_url = self._get_inference_service_url()
         version_id = str(self.model_version.version_id)
 
-        logger.info(
-            "Deploying model_version=%s target=%s to %s",
-            version_id, target_env, inference_url,
-        )
-
-        self._call_load_endpoint(inference_url, version_id, storage_url, task, class_names)
+        logger.info("Deploying model_version=%s target=%s", version_id, target_env)
 
         with transaction.atomic():
             # Retire any currently active deployment for this version
@@ -108,34 +98,30 @@ class InferenceOrchestrator:
                 is_active=True,
             )
 
+        if inference_url:
+            self._load_into_hosted_service(inference_url, class_names)
+
         logger.info("Deployment complete: version=%s env=%s", version_id, target_env)
         return deployment
 
     def undeploy(self, user=None) -> None:
         """
-        Unload the model from the inference service and mark it retired.
-
-        Raises:
-            RuntimeError: if the inference service call fails
+        Mark the version retired (and unload it from the hosted inference
+        service when one is configured, best effort). Devices keep running it
+        until Fleet sends them another version.
         """
         from inferences.models import InferenceDeployment
 
         inference_url = self._get_inference_service_url()
         version_id = str(self.model_version.version_id)
 
-        logger.info("Undeploying model_version=%s from %s", version_id, inference_url)
+        logger.info("Undeploying model_version=%s", version_id)
 
-        try:
-            resp = requests.delete(
-                f"{inference_url}/v1/models/{version_id}",
-                timeout=30,
-            )
-            if resp.status_code not in (200, 404):
-                raise RuntimeError(
-                    f"Inference service returned {resp.status_code}: {resp.text}"
-                )
-        except requests.RequestException as e:
-            raise RuntimeError(f"Could not reach inference service: {e}") from e
+        if inference_url:
+            try:
+                requests.delete(f"{inference_url}/v1/models/{version_id}", timeout=15)
+            except requests.RequestException as e:
+                logger.warning("Could not unload %s from the hosted inference service: %s", version_id, e)
 
         with transaction.atomic():
             InferenceDeployment.objects.filter(
@@ -157,24 +143,20 @@ class InferenceOrchestrator:
             raise ValueError(
                 f"ModelVersion {mv.version_id} status is '{mv.status}', expected 'trained'."
             )
-        if not mv.onnx_model_key:
-            raise ValueError(
-                f"ModelVersion {mv.version_id} has no onnx_model_key. "
-                "ONNX export must complete before deployment."
-            )
 
-    def _get_onnx_presigned_url(self) -> str:
-        """Generate a presigned download URL for the ONNX artifact from the storage profile."""
-        mv = self.model_version
-        storage_profile = mv.storage_profile
-        if storage_profile is None:
-            raise ValueError(f"ModelVersion {mv.version_id} has no storage_profile set.")
+    def _load_into_hosted_service(self, inference_url: str, class_names: Optional[list[str]]) -> None:
+        """Best effort: a hosted service that can't take the version doesn't undo the promotion."""
+        from inferences.jobs import file_url, package
 
+        version_id = str(self.model_version.version_id)
         try:
-            url = storage_profile.generate_presigned_url(mv.onnx_model_key, expiry=3600)
-            return url
+            art = package(self.model_version)
+            # The same link logic as inference jobs (local storage works too)
+            storage_url = file_url(self.model_version.storage_profile, art.storage_key)
+            names = class_names or art.manifest.get("classes") or self._get_class_names()
+            self._call_load_endpoint(inference_url, version_id, storage_url, self._get_task_name(), names)
         except Exception as e:
-            raise ValueError(f"Could not generate presigned URL for ONNX artifact: {e}") from e
+            logger.warning("Version %s promoted, but the hosted inference service didn't load it: %s", version_id, e)
 
     def _get_class_names(self) -> list[str]:
         """Retrieve ordered class names from the project's AnnotationGroup."""
@@ -201,7 +183,8 @@ class InferenceOrchestrator:
         return name
 
     def _get_inference_service_url(self) -> str:
-        return os.getenv("INFERENCE_SERVICE_URL", "http://perceptra-inference:8080")
+        """The hosted inference service, if this server has one ("" = none)."""
+        return os.getenv("INFERENCE_SERVICE_URL", os.getenv("REMOTE_INFERENCE_URL", "")).rstrip("/")
 
     def _call_load_endpoint(
         self,
@@ -234,15 +217,16 @@ class InferenceOrchestrator:
         """Mark any previous production ModelVersion as 'retired'."""
         current_production = self.model_version.model.get_production_version()
         if current_production and current_production.pk != self.model_version.pk:
-            # Unload from inference service (best-effort)
-            try:
-                inference_url = self._get_inference_service_url()
-                requests.delete(
-                    f"{inference_url}/v1/models/{current_production.version_id}",
-                    timeout=15,
-                )
-            except Exception:
-                pass  # Don't block promotion if old model unload fails
+            # Unload from the hosted inference service, if there is one (best-effort)
+            inference_url = self._get_inference_service_url()
+            if inference_url:
+                try:
+                    requests.delete(
+                        f"{inference_url}/v1/models/{current_production.version_id}",
+                        timeout=15,
+                    )
+                except Exception:
+                    pass  # Don't block promotion if old model unload fails
 
             InferenceDeployment.objects.filter(
                 model_version=current_production, is_active=True

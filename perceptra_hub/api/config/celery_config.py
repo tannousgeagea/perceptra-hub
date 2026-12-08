@@ -203,6 +203,13 @@ class BaseConfig:
         'options': {'queue': 'activity', 'expires': 3000},
     },
 
+    # Inference jobs: requeue lapsed claims, move jobs no agent picked up to the platform
+    'inference-sweep': {
+        'task': 'activity:inference_sweep',
+        'schedule': 60.0,
+        'options': {'queue': 'activity', 'expires': 55},
+    },
+
     # Continuous training loop: evaluate retraining policies every hour
     'evaluate-retraining-policies': {
         'task': 'api.tasks.retraining.evaluate_retraining_policies',

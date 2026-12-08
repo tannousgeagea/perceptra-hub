@@ -1,15 +1,15 @@
 """
 Champion / challenger evaluation Celery task.
 
-Runs automatically after every training job completes:
-  1. Deploys the challenger (new version) to 'staging'
-  2. Validates it against the val split of its dataset version
-  3. Computes EvaluationReport metrics (reuses evaluation/pipeline.py dataclasses)
-  4. Compares against the champion (current production version), scored on the
-     same images, and on the field test set too once the model has one
-     (fleet/field_test.py)
-  5. Emits a recommendation with its reason; auto-promotes only when better on
-     both (a person decides otherwise)
+Runs automatically after every training job completes, in two phases:
+  1. Queues inference jobs (inferences/jobs.py): the challenger (new version)
+     and the champion (production) on the val split of the challenger's
+     dataset version, and on the model's field test set too once it has one
+     (fleet/field_test.py). They run wherever the organization's compute is.
+  2. When the last job ends (finish_evaluation), scores each version from the
+     stored predictions against the ground truth, here in the hub, and emits a
+     recommendation with its reason; auto-promotes only when better on both
+     (a person decides otherwise).
 """
 
 import logging
@@ -27,21 +27,16 @@ SCORE_CONFIDENCE = 0.25
 @shared_task(
     bind=True,
     queue='evaluation',
-    max_retries=2,
-    default_retry_delay=60,
     name='api.tasks.champion_challenger.run_champion_challenger_evaluation',
 )
 def run_champion_challenger_evaluation(self, evaluation_id: str, task_id: str = None):
     """
-    Execute champion/challenger evaluation for a ModelEvaluation record.
-
-    Called ~30 seconds after training completes (see train_model.py step 10).
+    Phase 1: queue the inference jobs of a ModelEvaluation. Called ~30 seconds
+    after training completes (queue_evaluation). Retries are the jobs' own
+    (a lapsed claim is requeued), so this task never retries.
     """
+    from inferences import jobs
     from inferences.models import ModelEvaluation
-    from common_utils.progress.core import track_progress
-
-    if task_id:
-        track_progress(task_id=task_id, percentage=0, message="Starting evaluation...", status="running")
 
     try:
         evaluation = ModelEvaluation.objects.select_related(
@@ -52,218 +47,202 @@ def run_champion_challenger_evaluation(self, evaluation_id: str, task_id: str = 
     except ModelEvaluation.DoesNotExist:
         logger.error("ModelEvaluation %s not found", evaluation_id)
         return
+    if evaluation.status != "pending":
+        return  # already started
 
-    evaluation.status = "running"
-    evaluation.save(update_fields=["status"])
+    from django.db import transaction
 
+    created = []
     try:
-        # The challenger must be loaded in the inference service to be scored
-        _ensure_deployed(evaluation.challenger)
-        challenger_metrics = _evaluate_model_version(evaluation.challenger, evaluation.dataset_version)
+        sets = _image_sets(evaluation)
+        if not sets["validation"]:
+            raise RuntimeError("There are no validation images to compare on")
 
-        # The champion on the same images (its stored training metrics were measured
-        # on another dataset version, so comparing them would mean nothing)
-        champion_metrics = {}
+        # The champion on the same images: its stored training metrics were measured
+        # on another dataset version, so comparing them would mean nothing
+        versions = [("challenger", evaluation.challenger)]
         if evaluation.champion is not None:
-            champion_metrics = _evaluate_model_version(evaluation.champion, evaluation.dataset_version)
-
-        evaluation.challenger_metrics = challenger_metrics
-        evaluation.champion_metrics = champion_metrics
-
-        # Compute delta on primary metric
-        primary = evaluation.primary_metric
-        challenger_score = challenger_metrics.get(primary, 0.0) or 0.0
-        champion_score = champion_metrics.get(primary, 0.0) or 0.0
-
-        delta = challenger_score - champion_score
-        evaluation.improvement_delta = delta
-
-        # The field test set: frames from the devices that neither version trained on
-        field = _score_field(evaluation)
-        evaluation.field_delta = field["delta"]
-
-        recommendation, evaluation.decision_reason = _decide(evaluation, delta, field)
-        evaluation.recommendation = recommendation
-
+            versions.append(("champion", evaluation.champion))
+        # One transaction: no job is dispatched before all exist (a fast worker
+        # must not conclude with half of them), and a failure leaves none behind
+        with transaction.atomic():
+            evaluation.status = "running"
+            evaluation.error_message = ""
+            evaluation.save(update_fields=["status", "error_message"])
+            for image_set, images in (("validation", sets["validation"]), ("field", sets["field"])):
+                for role, version in versions:
+                    if not images:
+                        continue
+                    job = jobs.submit(version, images, "evaluation", evaluation=evaluation, role=role,
+                                      image_set=image_set, confidence=SCORE_CONFIDENCE)
+                    if image_set == "field":
+                        _note(job, skipped_trained_on=sets["skipped"])
+                    created.append(job)
+        logger.info("Evaluation %s: %d inference jobs queued", evaluation_id, len(created))
         if task_id:
-            track_progress(
-                task_id=task_id, percentage=80,
-                message=f"Recommendation: {recommendation} (delta={delta:+.4f})",
-                status="running",
-            )
-
-        # Auto-promote if recommended
-        if recommendation == "promote":
-            error = _promote_challenger(evaluation)
-            if error:
-                evaluation.decision_reason = f"{evaluation.decision_reason} Promoting it failed: {error}"[:500]
-
-        evaluation.status = "completed"
-        evaluation.completed_at = timezone.now()
-        evaluation.save()
-
-        logger.info(
-            "Evaluation %s complete: recommendation=%s delta=%+.4f auto_promoted=%s",
-            evaluation_id, recommendation, delta, evaluation.auto_promoted,
-        )
-
-        if task_id:
-            track_progress(task_id=task_id, percentage=100, message="Evaluation complete", status="completed")
-
-        return {
-            "evaluation_id": evaluation_id,
-            "recommendation": recommendation,
-            "improvement_delta": delta,
-            "auto_promoted": evaluation.auto_promoted,
-        }
+            from common_utils.progress.core import track_progress
+            track_progress(task_id=task_id, percentage=10, message="Running both versions…", status="running")
+        return {"evaluation_id": evaluation_id, "jobs": [j.job_id for j in created]}
 
     except Exception as e:
-        error_trace = traceback.format_exc()
-        logger.error("Evaluation %s failed: %s\n%s", evaluation_id, e, error_trace)
+        logger.error("Evaluation %s failed: %s\n%s", evaluation_id, e, traceback.format_exc())
         evaluation.status = "failed"
-        evaluation.error_message = str(e)
+        evaluation.error_message = str(e)[:2000]
         evaluation.save(update_fields=["status", "error_message"])
+        return {"evaluation_id": evaluation_id, "error": str(e)}
 
-        if task_id:
-            track_progress(task_id=task_id, percentage=0, message=f"Failed: {e}", status="failed")
 
-        raise self.retry(exc=e)
+def finish_evaluation(evaluation_id: str) -> None:
+    """
+    Phase 2, called when one of the evaluation's jobs ends: once none is left
+    running, score both versions from their predictions, decide, and promote
+    when that's the decision. A job that failed fails the evaluation with its reason.
+    """
+    from django.db import transaction
+
+    from inferences.jobs import ACTIVE
+    from inferences.models import ModelEvaluation
+
+    with transaction.atomic():
+        # Lock the evaluation row only (the champion join is nullable, which Postgres can't lock)
+        evaluation = (ModelEvaluation.objects.select_for_update(of=("self",))
+                      .select_related("challenger__model", "champion__model").filter(evaluation_id=evaluation_id).first())
+        if evaluation is None or evaluation.status != "running":
+            return
+        all_jobs = list(evaluation.inference_jobs.select_related("model_version"))
+        if any(j.status in ACTIVE for j in all_jobs):
+            return
+        try:
+            bad = next((j for j in all_jobs if j.status != "completed"), None)
+            if bad is not None:
+                name = bad.model_version.version_name or f"v{bad.model_version.version_number}"
+                raise RuntimeError(f"Running {name} on the {bad.image_set} images {bad.status}: "
+                                   f"{bad.error_message or 'no reason given'}")
+            by = {(j.evaluation_role, j.image_set): j for j in all_jobs}
+            if ("challenger", "validation") not in by:
+                raise RuntimeError("The comparison has no validation results")
+            _conclude(evaluation, by)
+        except Exception as e:
+            logger.error("Evaluation %s failed: %s", evaluation_id, e)
+            evaluation.status = "failed"
+            evaluation.error_message = str(e)[:2000]
+            evaluation.completed_at = timezone.now()
+            evaluation.save(update_fields=["status", "error_message", "completed_at"])
+
+
+def _conclude(evaluation, by: dict) -> None:
+    """Scores, delta, decision, promotion; saves the evaluation as completed."""
+    evaluation.challenger_metrics = _score(by[("challenger", "validation")], "validation")
+    evaluation.champion_metrics = _score(by[("champion", "validation")], "validation") \
+        if ("champion", "validation") in by else {}
+
+    primary = evaluation.primary_metric
+    delta = (evaluation.challenger_metrics.get(primary) or 0.0) - (evaluation.champion_metrics.get(primary) or 0.0)
+    evaluation.improvement_delta = delta
+
+    # The field test set: frames from the devices that neither version trained on
+    field = _score_field(evaluation, by)
+    evaluation.field_delta = field["delta"]
+
+    recommendation, evaluation.decision_reason = _decide(evaluation, delta, field)
+    evaluation.recommendation = recommendation
+    if recommendation == "promote":
+        error = _promote_challenger(evaluation)
+        if error:
+            evaluation.decision_reason = f"{evaluation.decision_reason} Promoting it failed: {error}"[:500]
+
+    evaluation.status = "completed"
+    evaluation.completed_at = timezone.now()
+    evaluation.save()
+    logger.info("Evaluation %s complete: recommendation=%s delta=%+.4f auto_promoted=%s",
+                evaluation.evaluation_id, recommendation, delta, evaluation.auto_promoted)
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _evaluate_model_version(model_version, dataset_version, project_images=None, label: str = "validation") -> dict:
+def _image_sets(evaluation) -> dict:
     """
-    Run inference and compute metrics on the dataset version's val split, or on
-    `project_images` (the field test set) when given.
-
-    Reuses the stored PredictionImageResult records if they exist (kept under
-    the evaluation's dataset version), otherwise calls run_inference().
+    {"validation": the val split of the challenger's dataset version,
+     "field": the model's field test set (empty below its minimum),
+     "skipped": field frames left out because a version trained on them}
     """
-    from inferences.models import PredictionImageResult, PredictionOverlay
+    from fleet import field_test
     from projects.models import VersionImage
-    from common_utils.inference.utils import run_inference
-    from django.db import transaction
 
-    if project_images is None:
-        project_images = [
-            vi.project_image for vi in VersionImage.objects.filter(
-                version=dataset_version,
-                split__in=["val", "valid"],
-            ).select_related("project_image__image")
-        ]
+    validation = [vi.project_image for vi in VersionImage.objects.filter(
+        version=evaluation.dataset_version, split__in=["val", "valid"]).select_related("project_image")]
+    field, skipped = field_test.test_images(evaluation.challenger.model, [evaluation.challenger, evaluation.champion])
+    return {
+        "validation": validation,
+        "field": field if len(field) >= field_test.MIN_IMAGES else [],
+        "skipped": skipped,
+    }
 
+
+def _note(job, **values) -> None:
+    """Keep facts about a job's images with its results (finish() merges into result_summary)."""
+    from compute.models import InferenceJob
+    job.result_summary = {**(job.result_summary or {}), **values}
+    InferenceJob.objects.filter(pk=job.pk).update(result_summary=job.result_summary)
+
+
+def _score(job, label: str) -> dict:
+    """
+    Precision, recall and F1 of one finished job's predictions against the
+    ground truth: every box a person drew, imported or approved (field frames
+    carry reviewed predictions, not manual boxes).
+    """
     from annotations.models import Annotation, ground_truth_q
+    from inferences.jobs import predictions_by_image
+
+    predictions = predictions_by_image(job)
+    truth: dict = {}
+    for gt in (Annotation.objects.filter(ground_truth_q(), project_image_id__in=list(predictions),
+                                         is_active=True, is_deleted=False).select_related("annotation_class")):
+        truth.setdefault(gt.project_image_id, []).append(gt)
 
     tp = fp = fn = 0
-    scored = failed = 0
-    last_error = None
-
-    for project_image in project_images:
-        image = project_image.image
-        result, created = PredictionImageResult.objects.get_or_create(
-            model_version=model_version,
-            dataset_version=dataset_version,
-            image=image,
-        )
-
-        if created:
-            # Need to run inference
-            try:
-                preds = run_inference(
-                    image=image,
-                    model_version_id=str(model_version.version_id),
-                    confidence_threshold=SCORE_CONFIDENCE,
-                )
-            except Exception as e:
-                logger.warning("Inference failed for image %s: %s", image.id, e)
-                result.delete()
-                failed += 1
-                last_error = e
-                continue
-
-            overlays = []
-            for pred in preds:
-                bbox = pred.get("bbox", {})
-                if isinstance(bbox, dict):
-                    bbox_list = [
-                        bbox.get("x_min", 0.0), bbox.get("y_min", 0.0),
-                        bbox.get("x_max", 0.0), bbox.get("y_max", 0.0),
-                    ]
-                elif isinstance(bbox, list):
-                    bbox_list = bbox
-                else:
-                    continue
-                overlays.append(PredictionOverlay(
-                    prediction_result=result,
-                    class_id=pred.get("class_id"),
-                    class_label=pred.get("class_label", ""),
-                    confidence=pred.get("confidence", 0.0),
-                    bbox=bbox_list,
-                ))
-            with transaction.atomic():
-                PredictionOverlay.objects.bulk_create(overlays)
-
-        # Compare predictions vs. ground truth: every box a person drew, imported or
-        # approved (field frames carry reviewed predictions, not manual boxes)
-        gt_annotations = Annotation.objects.filter(
-            ground_truth_q(),
-            project_image=project_image,
-            is_active=True,
-            is_deleted=False,
-        ).select_related("annotation_class")
-        # Results stored by Validate keep boxes down to 0.01: score both versions at one threshold
-        overlays_qs = PredictionOverlay.objects.filter(prediction_result=result, confidence__gte=SCORE_CONFIDENCE)
-
-        image_tp, image_fp, image_fn = _match_predictions_to_gt(
-            list(overlays_qs), list(gt_annotations)
-        )
+    for image_id, preds in predictions.items():
+        # Both versions at one threshold, whatever the job was asked for
+        kept = [p for p in preds if (p.get("confidence") or 0.0) >= SCORE_CONFIDENCE]
+        image_tp, image_fp, image_fn = _match_predictions_to_gt(kept, truth.get(image_id, []))
         tp += image_tp
         fp += image_fp
         fn += image_fn
-        scored += 1
 
-    if scored == 0 and failed:
-        # Every image failed: a score of 0 would read as "the model is useless"
-        raise RuntimeError(f"Inference failed on all {failed} {label} images: {last_error}")
+    scored = len(predictions)
+    failed = job.done_images - scored
     if scored == 0:
-        raise RuntimeError(f"There are no {label} images to compare on")
+        # Every image failed: a score of 0 would read as "the model is useless"
+        raise RuntimeError(f"Inference failed on all {job.total_images} {label} images")
 
     total_gt = tp + fn
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
     recall = tp / total_gt if total_gt > 0 else 0.0
     f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
-
     return {
         "tp": tp, "fp": fp, "fn": fn,
         "precision": round(precision, 4),
         "recall": round(recall, 4),
         "f1_score": round(f1, 4),
-        "total_images": len(project_images),
+        "total_images": job.total_images,
         "scored_images": scored,
-        "failed_images": failed,
+        "failed_images": max(0, failed),
     }
 
 
-def _ensure_deployed(model_version) -> None:
-    """Load a version that isn't in staging or production into the inference service, as staging."""
-    if model_version.deployment_status in ("staging", "production"):
-        return
-    from inferences.orchestrator import InferenceOrchestrator
-    InferenceOrchestrator(model_version).deploy(target_env="staging")
-
-
-def _match_predictions_to_gt(overlays, gt_annotations, iou_threshold: float = 0.5) -> tuple[int, int, int]:
+def _match_predictions_to_gt(predictions, gt_annotations, iou_threshold: float = 0.5) -> tuple[int, int, int]:
     """
-    Greedy IoU matching between predictions and ground-truth boxes of the same
-    class (a box around the right object with the wrong class is a miss).
-    Most confident predictions match first. Returns (tp, fp, fn).
+    Greedy IoU matching between predictions ({class_name, confidence, bbox})
+    and ground-truth boxes of the same class (a box around the right object with
+    the wrong class is a miss). Most confident predictions match first.
+    Returns (tp, fp, fn).
     """
     if not gt_annotations:
-        return 0, len(overlays), 0
-    if not overlays:
+        return 0, len(predictions), 0
+    if not predictions:
         return 0, 0, len(gt_annotations)
 
     def _label(name) -> str:
@@ -272,13 +251,13 @@ def _match_predictions_to_gt(overlays, gt_annotations, iou_threshold: float = 0.
     gt_labels = [_label(gt.annotation_class.name) for gt in gt_annotations]
     matched_gt = set()
     tp = 0
-    for overlay in sorted(overlays, key=lambda o: o.confidence, reverse=True):
+    for pred in sorted(predictions, key=lambda p: p.get("confidence") or 0.0, reverse=True):
         best_iou = 0.0
         best_gt_idx = -1
         for idx, gt in enumerate(gt_annotations):
-            if idx in matched_gt or gt_labels[idx] != _label(overlay.class_label):
+            if idx in matched_gt or gt_labels[idx] != _label(pred.get("class_name")):
                 continue
-            iou = _bbox_iou(overlay.bbox, gt.data)
+            iou = _bbox_iou(pred.get("bbox"), gt.data)
             if iou > best_iou:
                 best_iou = iou
                 best_gt_idx = idx
@@ -287,7 +266,7 @@ def _match_predictions_to_gt(overlays, gt_annotations, iou_threshold: float = 0.
             tp += 1
             matched_gt.add(best_gt_idx)
 
-    fp = len(overlays) - tp
+    fp = len(predictions) - tp
     fn = len(gt_annotations) - len(matched_gt)
     return tp, fp, fn
 
@@ -317,26 +296,27 @@ def _bbox_iou(pred_bbox, gt_bbox) -> float:
         return 0.0
 
 
-def _score_field(evaluation) -> dict:
+def _score_field(evaluation, by: dict) -> dict:
     """
-    Both versions on the model's field test set, when it has enough reviewed
-    frames. Fills the evaluation's field metrics; returns the delta (None when
-    there is no field test set yet) and the counts for the decision's wording.
+    Both versions on the model's field test set, when it had enough reviewed
+    frames for jobs to run on. Fills the evaluation's field metrics; returns the
+    delta (None when there is no field test set yet) and the counts for the
+    decision's wording.
     """
     from fleet import field_test
 
     challenger, champion = evaluation.challenger, evaluation.champion
-    images, skipped = field_test.test_images(challenger.model, [challenger, champion])
-    out = {"delta": None, "images": len(images), "skipped": skipped, "min_images": field_test.MIN_IMAGES}
-    if len(images) < field_test.MIN_IMAGES:
-        return out
+    job = by.get(("challenger", "field"))
+    if job is None:
+        images, skipped = field_test.test_images(challenger.model, [challenger, champion])
+        return {"delta": None, "images": len(images), "skipped": skipped, "min_images": field_test.MIN_IMAGES}
 
+    skipped = (job.result_summary or {}).get("skipped_trained_on", 0)
+    out = {"delta": None, "images": job.total_images, "skipped": skipped, "min_images": field_test.MIN_IMAGES}
     extra = {"skipped_trained_on": skipped}
-    evaluation.challenger_field_metrics = {
-        **_evaluate_model_version(challenger, evaluation.dataset_version, images, "field test"), **extra}
-    if champion is not None:
-        evaluation.champion_field_metrics = {
-            **_evaluate_model_version(champion, evaluation.dataset_version, images, "field test"), **extra}
+    evaluation.challenger_field_metrics = {**_score(job, "field test"), **extra}
+    if ("champion", "field") in by:
+        evaluation.champion_field_metrics = {**_score(by[("champion", "field")], "field test"), **extra}
         primary = evaluation.primary_metric
         out["delta"] = (evaluation.challenger_field_metrics.get(primary) or 0.0) \
             - (evaluation.champion_field_metrics.get(primary) or 0.0)

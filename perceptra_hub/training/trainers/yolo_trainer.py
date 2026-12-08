@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Optional
 import logging
 
-from .base import BaseTrainer, TrainingConfig, TrainingMetrics, TrainingResult
+from .base import BaseTrainer, TrainingConfig, TrainingMetrics, TrainingResult, lower_onnx_ir_version
 import torch
 
 logger = logging.getLogger(__name__)
@@ -420,7 +420,7 @@ class YOLOTrainer(BaseTrainer):
             logger.warning(f"Expected best checkpoint not found: {best_checkpoint}")
             best_checkpoint = final_checkpoint if final_checkpoint.exists() else best_checkpoint
 
-        onnx_path = self.export_model(best_checkpoint)
+        onnx_path = lower_onnx_ir_version(self.export_model(best_checkpoint))
         training_time = time.time() - start_time
 
         result = TrainingResult(

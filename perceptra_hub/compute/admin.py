@@ -398,6 +398,7 @@ class InferenceJobAdmin(ModelAdmin):
     
     list_filter = (
         'status',
+        'purpose',
         'organization',
         'agent',
         'model_version',
@@ -417,8 +418,9 @@ class InferenceJobAdmin(ModelAdmin):
         'started_at',
         'completed_at',
         'duration',
+        'evaluation',
     )
-    
+
     autocomplete_fields = (
         'organization',
         'agent',
@@ -442,18 +444,32 @@ class InferenceJobAdmin(ModelAdmin):
         }),
         ('Input', {
             'fields': (
+                'purpose',
                 'image_ids',
                 'confidence_threshold',
+                'options',
             )
         }),
-        ('ONNX Model', {
+        ('Where it runs', {
             'fields': (
-                'onnx_presigned_url',
-                'onnx_url_expires_at',
+                'compute_profile',
+                'provider',
+                'lease_expires_at',
+                'attempts',
+                'runtime',
+            )
+        }),
+        ('Evaluation', {
+            'fields': (
+                'evaluation',
+                'evaluation_role',
+                'image_set',
             )
         }),
         ('Results', {
             'fields': (
+                'total_images',
+                'done_images',
                 'result_summary',
                 'error_message',
             )

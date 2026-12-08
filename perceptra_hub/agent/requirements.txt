@@ -25,6 +25,9 @@ onnxslim==0.1.34
 # Newest that runs on CUDA 12 (torch cu128); 1.28+ need CUDA 13 and fall back to CPU.
 # It finds the CUDA/cuDNN libraries torch installs when torch is imported first.
 onnxruntime-gpu==1.26.0
+# Inference jobs predict exactly like the devices: the same library, pinned to
+# the commit edge-inference uses (edge-inference/pyproject.toml)
+perceptra-inference @ https://github.com/tannousgeagea/perceptra-inference/archive/12ac1d3c502c5d46840d4e84aceb07e607f24e79.tar.gz
 onnxscript  # torch 2.9+ exports ONNX through this
 transformers==4.40.0  # RT-DETR
 timm==0.9.16  # Vision models

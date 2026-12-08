@@ -218,7 +218,7 @@ async def get_split_statistics(
         
         # Count by mode
         train_count = finalized.filter(mode__mode='train').count()
-        val_count = finalized.filter(mode__mode='valid').count()
+        val_count = finalized.filter(mode__mode__in=['val', 'valid']).count()
         test_count = finalized.filter(mode__mode='test').count()
         unsplit_count = finalized.filter(mode__isnull=True).count()
         

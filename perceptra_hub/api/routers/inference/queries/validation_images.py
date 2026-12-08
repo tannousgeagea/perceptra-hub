@@ -99,7 +99,7 @@ def get_validation_images(
             "id": image.id,
             "width": image.width,
             "height": image.height,
-            "original": image.image_file.url,  # or image.image_url if custom field
+            "original": image.get_download_url(expiration=3600),
             "confidence": avg_conf,
             "boundingBoxes": all_boxes
         })
