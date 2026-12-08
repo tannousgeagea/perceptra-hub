@@ -13,6 +13,32 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def lower_onnx_ir_version(onnx_path: Optional[Path]) -> Optional[Path]:
+    """
+    Rewrite an exported model with the lowest ONNX IR version its operator sets
+    need. Exporters write the newest IR their onnx library knows (torch 2.10 +
+    onnx 1.23: IR 14), which onnxruntime 1.26 — on the devices, the agents and
+    the platform — refuses, although an opset-18 model only needs IR 8.
+    Best effort: the file is left as it was if anything goes wrong.
+    """
+    if not onnx_path or not Path(onnx_path).exists():
+        return onnx_path
+    try:
+        import onnx
+        from onnx import helper
+
+        model = onnx.load(str(onnx_path))
+        needed = helper.find_min_ir_version_for(list(model.opset_import), ignore_unknown=True)
+        if model.ir_version > needed:
+            logger.info(f"ONNX IR version {model.ir_version} -> {needed} (what its operator sets need)")
+            model.ir_version = needed
+            onnx.checker.check_model(model)
+            onnx.save(model, str(onnx_path))
+    except Exception as e:
+        logger.warning(f"Could not lower the ONNX IR version of {onnx_path}: {e}")
+    return onnx_path
+
+
 @dataclass
 class TrainingConfig:
     """Universal training configuration"""
@@ -375,7 +401,7 @@ class BaseTrainer(ABC):
         onnx_path = None
         if best_checkpoint_path:
             logger.info("Exporting model")
-            onnx_path = self.export_model(best_checkpoint_path)
+            onnx_path = lower_onnx_ir_version(self.export_model(best_checkpoint_path))
         
         # Get final checkpoint
         final_checkpoint_path = self.config.output_dir / f'checkpoint_final.pt'

@@ -87,6 +87,10 @@ RUN pip3 install httpx>=0.24.0  # For async HTTP requests
 RUN pip3 install authlib>=1.2.0  # OAuth library (optional but recommended)
 RUN pip3 install orjson
 RUN pip3 install perceptra-seg
+# Inference jobs on the platform's workers (CPU), with the library the devices and agents use.
+# onnxruntime 1.23.2 is the newest built for Python 3.10 (1.24+ need 3.11); it reads ONNX IR <= 11,
+# and agent/batch_inference.py lowers the IR version of newer exports when their opset allows it.
+RUN pip3 install onnxruntime==1.23.2 perceptra-inference
 
 # upgrade everything
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -q -y \

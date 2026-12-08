@@ -8,6 +8,8 @@ This agent:
 3. Polls for training jobs
 4. Executes training using modular trainers
 5. Reports progress and uploads artifacts
+6. Runs inference jobs (comparisons, auto-annotation) in a second thread,
+   next to training unless INFERENCE_WHILE_TRAINING=false
 """
 import os
 import sys
@@ -15,6 +17,7 @@ import time
 import json
 import logging
 import signal
+import threading
 import requests
 import GPUtil
 import psutil
@@ -37,6 +40,9 @@ AGENT_SECRET = os.getenv('AGENT_SECRET')
 AGENT_ID = os.getenv('AGENT_ID')
 POLL_INTERVAL = int(os.getenv('POLL_INTERVAL', '10'))  # seconds
 HEARTBEAT_INTERVAL = int(os.getenv('HEARTBEAT_INTERVAL', '30'))  # seconds
+# Inference jobs (comparisons, auto-annotation) are short: run them next to a
+# training run instead of waiting hours behind it. "false" waits for training to end.
+INFERENCE_WHILE_TRAINING = os.getenv('INFERENCE_WHILE_TRAINING', 'true').lower() not in ('0', 'false', 'no')
 # Baked into the image at build time: the hub release it belongs to
 AGENT_VERSION = os.getenv('AGENT_VERSION', 'dev')
 # When this agent process started (unix time), so the platform can show its uptime
@@ -447,7 +453,9 @@ class Agent:
         self.inference_executor = InferenceJobExecutor(self.client)
         self.monitor = SystemMonitor()
         self.last_heartbeat = 0
-        self.current_job = None
+        self.current_job = None        # training, run in the main loop
+        self.current_inference = None  # inference, run in its own thread
+        self._heartbeat_lock = threading.Lock()
     
     def run(self):
         """Main agent loop"""
@@ -461,27 +469,24 @@ class Agent:
         
         # Initial heartbeat
         self._send_heartbeat('ready')
-        
+
+        # Inference jobs in their own thread (it also keeps heartbeats going while training blocks this loop)
+        threading.Thread(target=self._inference_loop, name='inference', daemon=True).start()
+
         logger.info('Agent ready, starting main loop')
-        
+
         while not shutdown_requested:
             try:
                 # Send heartbeat if needed
-                if time.time() - self.last_heartbeat >= HEARTBEAT_INTERVAL:
-                    status = 'busy' if self.current_job else 'ready'
-                    self._send_heartbeat(status)
-                
-                # Poll for jobs if not busy
+                self._heartbeat_if_due()
+
+                # Poll for training jobs if not busy
                 if not self.current_job:
                     job = self.client.poll_job()
                     if job:
                         self._execute_job(job)
                     else:
-                        inf_job = self.client.poll_inference_job()
-                        if inf_job:
-                            self._execute_inference_job(inf_job)
-                        else:
-                            time.sleep(POLL_INTERVAL)
+                        time.sleep(POLL_INTERVAL)
                 else:
                     # Job in progress, wait
                     time.sleep(1)
@@ -494,12 +499,35 @@ class Agent:
     
     def _send_heartbeat(self, status: str):
         """Send heartbeat to platform"""
-        gpu_info = self.monitor.get_gpu_info()
-        system_info = self.monitor.get_system_info()
-        
-        success = self.client.heartbeat(status, gpu_info, system_info)
-        if success:
-            self.last_heartbeat = time.time()
+        with self._heartbeat_lock:
+            gpu_info = self.monitor.get_gpu_info()
+            system_info = self.monitor.get_system_info()
+
+            success = self.client.heartbeat(status, gpu_info, system_info)
+            if success:
+                self.last_heartbeat = time.time()
+
+    def _heartbeat_if_due(self):
+        if time.time() - self.last_heartbeat >= HEARTBEAT_INTERVAL:
+            self._send_heartbeat('busy' if self.current_job or self.current_inference else 'ready')
+
+    def _inference_loop(self):
+        """Fetch and run inference jobs, next to training unless INFERENCE_WHILE_TRAINING is off."""
+        while not shutdown_requested:
+            try:
+                # Training blocks the main loop: keep the platform hearing from this agent
+                self._heartbeat_if_due()
+                if self.current_job and not INFERENCE_WHILE_TRAINING:
+                    time.sleep(POLL_INTERVAL)
+                    continue
+                job = self.client.poll_inference_job()
+                if job:
+                    self._execute_inference_job(job)
+                else:
+                    time.sleep(POLL_INTERVAL)
+            except Exception as e:
+                logger.error(f'Error in inference loop: {e}', exc_info=True)
+                time.sleep(5)
     
     def _execute_job(self, job: Dict[str, Any]):
         """Execute training job"""
@@ -540,7 +568,7 @@ class Agent:
     def _execute_inference_job(self, job: Dict[str, Any]):
         """Execute inference job on local GPU"""
         job_id = job['job_id']
-        self.current_job = job_id
+        self.current_inference = job_id
         try:
             logger.info(f'Executing inference job: {job_id}')
             success, summary, error = self.inference_executor.execute(job)
@@ -551,7 +579,7 @@ class Agent:
         except Exception as e:
             logger.error(f'Failed to execute inference job: {e}', exc_info=True)
         finally:
-            self.current_job = None
+            self.current_inference = None
 
     def _signal_handler(self, signum, frame):
         """Handle shutdown signals"""

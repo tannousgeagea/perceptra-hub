@@ -1,28 +1,27 @@
 # api/validation.py
+"""
+POST /api/v1/validate-model/{model_version_id}
 
-import time
+Runs the version on its dataset version's validation images as an inference
+job on the organization's compute (inferences/jobs.py); when the job completes,
+its predictions are stored per image (PredictionImageResult) for the evaluation
+dashboards. Returns at once; progress is reported under X-Request-ID
+(/api/v1/progress/{task_id}).
+"""
 import uuid
 from fastapi import Header
 from fastapi import APIRouter, Depends, HTTPException
 from api.dependencies import RequestContext, get_request_context
+from inferences import jobs
 from ml_models.models import ModelVersion
 from projects.dependencies import require_project_permission
-from projects.models import VersionImage, ImageMode
-from inferences.models import PredictionImageResult, PredictionOverlay
-from common_utils.inference.utils import run_inference
-from django.db import transaction
+from projects.models import VersionImage
+from inferences.models import PredictionImageResult
 from typing_extensions import Annotated
 from typing import Optional
 from common_utils.progress.core import track_progress
 
 router = APIRouter()
-
-def _xyxyn(pred: dict):
-    """The box as [x_min, y_min, x_max, y_max] (0–1). The service sends {"bbox": {"x_min": …}}."""
-    box = pred.get("bbox", pred.get("xyxyn"))
-    if isinstance(box, dict):
-        return [box.get("x_min", 0.0), box.get("y_min", 0.0), box.get("x_max", 0.0), box.get("y_max", 0.0)]
-    return box if isinstance(box, list) and len(box) == 4 else None
 
 
 @router.post("/validate-model/{model_version_id}")
@@ -35,7 +34,7 @@ def validate_model(
     track_progress(task_id=task_id, percentage=0, message="Initiating Validation ...", status="pending")
     try:
         try:
-            model_version = ModelVersion.objects.select_related("model__project").get(
+            model_version = ModelVersion.objects.select_related("model__project", "model__organization").get(
                 id=model_version_id, model__organization=ctx.organization
             )
         except ModelVersion.DoesNotExist:
@@ -49,60 +48,30 @@ def validate_model(
             raise
 
         version = model_version.dataset_version
-        mode = ImageMode.objects.get(mode="valid")
-        version_images = VersionImage.objects.filter(version=version, project_image__mode=mode)
-        created_results = 0
+        # The dataset version's val split (as the champion/challenger comparison uses)
+        version_images = VersionImage.objects.filter(version=version, split__in=["val", "valid"])
 
-        track_progress(task_id=task_id, percentage=0, message="Started Validation", status="pending")
-        for i, vi in enumerate(version_images):
-            image = vi.project_image.image
-            dataset_version = vi.version 
+        # Images already validated keep their results
+        done = set(PredictionImageResult.objects.filter(model_version=model_version, dataset_version=version)
+                   .values_list("image_id", flat=True))
+        todo = [vi.project_image for vi in version_images.select_related("project_image")
+                if vi.project_image.image_id not in done]
 
-            # Skip if already validated
-            if PredictionImageResult.objects.filter(
-                model_version=model_version,
-                dataset_version=dataset_version,
-                image=image
-            ).exists():
-                continue
+        # Boxes down to 0.01 are kept so the dashboards can vary the threshold
+        track_progress(task_id=task_id, percentage=0, message="Queued", status="pending")
+        try:
+            job = jobs.submit(model_version, todo, "validate", user=ctx.user, confidence=0.01,
+                              progress_task_id=task_id)
+        except (jobs.NotRunnable, jobs.NoCompute) as e:
+            track_progress(task_id=task_id, percentage=0, message=f"Failed: {e}", status="failed")
+            raise HTTPException(status_code=409, detail=str(e))
 
-            start_time  = time.time()
-            # The inference service knows models by version_id, not the database id in the URL
-            predictions = run_inference(image=image, model_version_id=str(model_version.version_id),
-                                        confidence_threshold=0.01)
-            inference_time = time.time() - start_time
-
-            with transaction.atomic():
-                result = PredictionImageResult.objects.create(
-                    model_version=model_version,
-                    dataset_version=dataset_version,
-                    image=image,
-                    inference_time=round(inference_time, 4),
-                )
-
-                overlay_objs = [
-                    PredictionOverlay(
-                        prediction_result=result,
-                        class_id=pred["class_id"],
-                        class_label=pred["class_label"],
-                        confidence=pred["confidence"],
-                        bbox=_xyxyn(pred),
-                        mask=pred.get("mask"),
-                        overlay_type=pred.get("overlay_type", "bbox"),
-                    )
-                    for pred in predictions
-                ]
-
-                PredictionOverlay.objects.bulk_create(overlay_objs)
-                created_results += 1
-            
-            track_progress(task_id=task_id, percentage=round((i / version_images.count()) * 100), message="Running Validation ...", status="running")
-
-        track_progress(task_id=task_id, percentage=100, message="✅ Validation completed successfully", status="completed")
         return {
-            "message": f"Validation completed for model version {model_version_id}",
-            "total_images_processed": version_images.count(),
-            "new_results_created": created_results
+            "message": f"Validation queued for model version {model_version_id}",
+            "job_id": job.job_id,
+            "task_id": task_id,
+            "total_images": version_images.count(),
+            "queued_images": len(todo),
         }
 
     except HTTPException:

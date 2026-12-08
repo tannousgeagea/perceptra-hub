@@ -1,195 +1,164 @@
 """
-Agent-facing endpoints for on-premise inference jobs.
+Agent-facing endpoints for inference jobs (inferences/jobs.py has the rules).
 
-GET  /api/v1/agents/poll/inference-job            → next pending job or empty
-POST /api/v1/agents/inference-jobs/{job_id}/results → agent posts predictions
+GET  /api/v1/agents/poll/inference-job                    → the next waiting job (now running on this agent), or empty
+GET  /api/v1/agents/inference-jobs/{job_id}/images         → the next images to run, with download links
+POST /api/v1/agents/inference-jobs/{job_id}/predictions    → a chunk of results (renews the claim)
+POST /api/v1/agents/inference-jobs/{job_id}/complete       → done, or failed with the reason
+
+Every call answers "cancelled": true once the job stopped being this agent's
+(cancelled, or its claim lapsed and it went back to the queue): the agent drops it.
 """
 import logging
-from typing import Optional, List
-from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel
-from asgiref.sync import sync_to_async
-from django.utils import timezone
+from typing import List, Optional
 
-from compute.models import Agent, InferenceJob
+from asgiref.sync import sync_to_async
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
 from api.routers.agent.utils import authenticate_agent_from_header
+from compute.models import Agent, InferenceJob
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/agents")
 
 
+class ModelPackage(BaseModel):
+    format: str
+    url: str
+    sha256: str
+    size_bytes: Optional[int] = None
+    manifest: dict = {}
+
+
 class InferenceJobPayload(BaseModel):
     job_id: Optional[str] = None
+    purpose: Optional[str] = None
     model_version_id: Optional[str] = None
     project_id: Optional[str] = None
-    image_ids: List[int] = []
+    total_images: int = 0
     confidence_threshold: float = 0.25
-    onnx_presigned_url: Optional[str] = None
+    options: dict = {}
+    model: Optional[ModelPackage] = None
 
 
-class PredictionResult(BaseModel):
-    image_id: int
-    predictions: List[dict]
+class ImageToRun(BaseModel):
+    project_image_id: int
+    url: str
 
 
-class InferenceResultsRequest(BaseModel):
-    predictions: List[PredictionResult] = []
-    annotations_created: int = 0
-    error: Optional[str] = None
+class NextImages(BaseModel):
+    images: List[ImageToRun] = []
+    remaining: int = 0
+    cancelled: bool = False
+
+
+class ImageResult(BaseModel):
+    project_image_id: int
+    predictions: List[dict] = []
+    error: Optional[str] = Field(None, max_length=2000)
+
+
+class ResultsChunk(BaseModel):
+    results: List[ImageResult] = Field(..., max_length=256)
+
+
+class ChunkAck(BaseModel):
+    done: int = 0
+    total: int = 0
+    cancelled: bool = False
+
+
+class Completion(BaseModel):
+    error: Optional[str] = Field(None, max_length=2000)
+    runtime: dict = {}
+
+
+def _base(request: Request) -> str:
+    return str(request.base_url)
+
+
+def _own_job(agent: Agent, job_id: str) -> Optional[InferenceJob]:
+    """The job if it is running on this agent; None if it stopped being its own."""
+    job = InferenceJob.objects.select_related("model_version", "project").filter(
+        job_id=job_id, organization=agent.organization).first()
+    if job is None:
+        raise HTTPException(status_code=404, detail="Inference job not found")
+    return job if job.status == "running" and job.agent_id == agent.id else None
 
 
 @router.get("/poll/inference-job", response_model=InferenceJobPayload)
-async def poll_for_inference_job(
-    agent: Agent = Depends(authenticate_agent_from_header),
-):
-    """Agent polls for the next pending inference job for its organization."""
+async def poll_for_inference_job(request: Request, agent: Agent = Depends(authenticate_agent_from_header)):
+    """The oldest waiting job for this agent's organization, now claimed by it."""
+    from inferences import jobs
 
     @sync_to_async
     def _poll():
-        job = (
-            InferenceJob.objects
-            .filter(organization=agent.organization, status='pending')
-            .select_related('model_version', 'project')
-            .order_by('created_at')
-            .first()
-        )
-        if not job:
-            return None
+        while True:
+            job = jobs.claim_for_agent(agent)
+            if job is None:
+                return InferenceJobPayload()
+            try:
+                model = jobs.model_payload(job, _base(request))
+            except Exception as e:
+                # This version can't be run anywhere: fail the job, offer the next one
+                jobs.finish(job, error=str(e))
+                continue
+            return InferenceJobPayload(
+                job_id=job.job_id, purpose=job.purpose, model_version_id=str(job.model_version.version_id),
+                project_id=str(job.project.project_id), total_images=job.total_images,
+                confidence_threshold=job.confidence_threshold,
+                options={k: v for k, v in (job.options or {}).items() if k != "progress_task_id"},
+                model=ModelPackage(**model),
+            )
 
-        _maybe_refresh_onnx_url(job)
-
-        job.agent = agent
-        job.status = 'running'
-        job.started_at = timezone.now()
-        job.save(update_fields=['agent', 'status', 'started_at'])
-
-        return InferenceJobPayload(
-            job_id=job.job_id,
-            model_version_id=str(job.model_version.version_id),
-            project_id=str(job.project.project_id),
-            image_ids=job.image_ids,
-            confidence_threshold=job.confidence_threshold,
-            onnx_presigned_url=job.onnx_presigned_url,
-        )
-
-    result = await _poll()
-    return result or InferenceJobPayload()
+    return await _poll()
 
 
-@router.post("/inference-jobs/{job_id}/results")
-async def submit_inference_results(
-    job_id: str,
-    body: InferenceResultsRequest,
-    agent: Agent = Depends(authenticate_agent_from_header),
-):
-    """Agent posts inference results; platform bulk-creates Annotation records."""
+@router.get("/inference-jobs/{job_id}/images", response_model=NextImages)
+async def next_inference_images(job_id: str, request: Request, limit: int = Query(16, ge=1, le=64),
+                                agent: Agent = Depends(authenticate_agent_from_header)):
+    from inferences import jobs
 
     @sync_to_async
-    def _handle():
-        try:
-            job = InferenceJob.objects.select_related(
-                'model_version', 'project', 'organization'
-            ).get(job_id=job_id, agent=agent)
-        except InferenceJob.DoesNotExist:
-            raise HTTPException(status_code=404, detail="Inference job not found")
+    def _next():
+        job = _own_job(agent, job_id)
+        if job is None:
+            return NextImages(cancelled=True)
+        images = jobs.next_images(job, limit, _base(request))
+        return NextImages(images=[ImageToRun(**i) for i in images], remaining=len(jobs.remaining_ids(job)))
 
-        if job.status not in ('running', 'pending'):
-            raise HTTPException(status_code=400, detail=f"Job is already {job.status}")
-
-        if body.error:
-            job.status = 'failed'
-            job.error_message = body.error
-            job.completed_at = timezone.now()
-            job.save(update_fields=['status', 'error_message', 'completed_at'])
-            logger.error("Inference job %s failed: %s", job_id, body.error)
-            return {"status": "failed"}
-
-        from annotations.models import Annotation
-        from projects.models import ProjectImage
-        from images.models import Image
-        from django.db import transaction
-
-        # Build class_id → AnnotationClass lookup for the project
-        class_id_lookup: dict = {}
-        try:
-            from annotations.models import AnnotationClass, AnnotationGroup
-            group = AnnotationGroup.objects.filter(project=job.project).first()
-            if group:
-                for cls in AnnotationClass.objects.filter(annotation_group=group):
-                    class_id_lookup[cls.class_id] = cls
-                    class_id_lookup[cls.name.lower()] = cls
-        except Exception as e:
-            logger.warning("Could not build class lookup: %s", e)
-
-        annotations_created = 0
-        with transaction.atomic():
-            for pred_result in body.predictions:
-                try:
-                    image = Image.objects.get(pk=pred_result.image_id)
-                    project_image = ProjectImage.objects.filter(
-                        project=job.project, image=image
-                    ).first()
-                    if not project_image:
-                        continue
-
-                    new_annotations = []
-                    for pred in pred_result.predictions:
-                        label = pred.get('class_label', '')
-                        class_id = pred.get('class_id')
-                        ann_class = class_id_lookup.get(class_id) or class_id_lookup.get(
-                            label.lower() if label else ''
-                        )
-                        if not ann_class:
-                            continue
-                        bbox = pred.get('bbox', [])
-                        new_annotations.append(Annotation(
-                            project_image=project_image,
-                            annotation_class=ann_class,
-                            annotation_source='prediction',
-                            model_version=job.model_version,
-                            confidence=pred.get('confidence', 0.0),
-                            annotation_type='BoundingBox',
-                            data=bbox,
-                            is_active=True,
-                            is_deleted=False,
-                        ))
-                    if new_annotations:
-                        Annotation.objects.bulk_create(new_annotations, ignore_conflicts=True)
-                        annotations_created += len(new_annotations)
-                        project_image.annotated = True
-                        project_image.save(update_fields=['annotated'])
-                except Exception as e:
-                    logger.warning("Failed to create annotations for image %s: %s",
-                                   pred_result.image_id, e)
-
-        job.status = 'completed'
-        job.result_summary = {'annotations_created': annotations_created}
-        job.completed_at = timezone.now()
-        job.save(update_fields=['status', 'result_summary', 'completed_at'])
-
-        logger.info("Inference job %s completed: %d annotations created", job_id, annotations_created)
-        return {"status": "completed", "annotations_created": annotations_created}
-
-    return await _handle()
+    return await _next()
 
 
-def _maybe_refresh_onnx_url(job: InferenceJob) -> None:
-    if job.onnx_url_expires_at and job.onnx_url_expires_at > timezone.now():
-        return
-    try:
-        mv = job.model_version
-        if not getattr(mv, 'onnx_model_key', None):
-            return
-        storage_profile = getattr(mv, 'storage_profile', None)
-        if not storage_profile:
-            return
-        from storage.services import get_storage_adapter_for_profile
-        from datetime import timedelta
-        adapter = get_storage_adapter_for_profile(storage_profile)
-        result = adapter.generate_presigned_url(mv.onnx_model_key, expiration=3600, method='GET')
-        job.onnx_presigned_url = result.url
-        job.onnx_url_expires_at = timezone.now() + timedelta(seconds=3500)
-        job.save(update_fields=['onnx_presigned_url', 'onnx_url_expires_at'])
-    except Exception as e:
-        logger.warning("Failed to refresh ONNX presigned URL: %s", e)
+@router.post("/inference-jobs/{job_id}/predictions", response_model=ChunkAck)
+async def submit_inference_predictions(job_id: str, body: ResultsChunk,
+                                       agent: Agent = Depends(authenticate_agent_from_header)):
+    from inferences import jobs
+
+    @sync_to_async
+    def _record():
+        job = _own_job(agent, job_id)
+        if job is None:
+            return ChunkAck(cancelled=True)
+        done = jobs.record(job, [r.model_dump() for r in body.results])
+        return ChunkAck(done=done, total=job.total_images)
+
+    return await _record()
+
+
+@router.post("/inference-jobs/{job_id}/complete")
+async def complete_inference_job(job_id: str, body: Completion,
+                                 agent: Agent = Depends(authenticate_agent_from_header)):
+    from inferences import jobs
+
+    @sync_to_async
+    def _complete():
+        job = _own_job(agent, job_id)
+        if job is None:
+            return {"status": "cancelled", "cancelled": True}
+        job = jobs.finish(job, error=body.error or "", runtime={**body.runtime, "executor": "agent", "agent": agent.name})
+        return {"status": job.status, "error": job.error_message or None}
+
+    return await _complete()

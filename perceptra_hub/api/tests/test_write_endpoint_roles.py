@@ -76,7 +76,8 @@ NO_ROLE_NEEDED = {
     ("POST", "/edge/samples"): "device key; the model's sampling policy (set by project admins) and the site switch decide",
     ("PUT", "/edge/samples/{sample_id}/file"): "device key; only the calling device's own pending sample",
     ("POST", "/edge/samples/{sample_id}/done"): "device key; only the calling device's own sample, into the model's project",
-    ("POST", "/agents/inference-jobs/{job_id}/results"): "agent credentials; the agent's own jobs only",
+    ("POST", "/agents/inference-jobs/{job_id}/predictions"): "agent credentials; only the job running on this agent",
+    ("POST", "/agents/inference-jobs/{job_id}/complete"): "agent credentials; only the job running on this agent",
 }
 
 

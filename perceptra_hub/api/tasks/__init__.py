@@ -9,5 +9,6 @@ from . import (
     # comparison and the daily metric snapshot were rejected as unregistered.
     retraining,
     champion_challenger,
+    inference_jobs,
 )
 from .evaluation import alert, metric_snapshot
