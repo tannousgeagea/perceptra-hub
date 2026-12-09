@@ -240,35 +240,41 @@ def _match_predictions_to_gt(predictions, gt_annotations, iou_threshold: float =
     the wrong class is a miss). Most confident predictions match first.
     Returns (tp, fp, fn).
     """
-    if not gt_annotations:
-        return 0, len(predictions), 0
-    if not predictions:
-        return 0, 0, len(gt_annotations)
+    truth = [{"class_name": gt.annotation_class.name, "bbox": gt.data} for gt in gt_annotations]
+    tp = len(match_boxes(predictions, truth, iou_threshold))
+    return tp, len(predictions) - tp, len(truth) - tp
 
+
+def match_boxes(predictions, truth, iou_threshold: float = 0.5) -> dict:
+    """
+    {prediction index: (ground-truth index, IoU)} — greedy IoU matching between
+    predictions ({class_name, confidence, bbox}) and ground-truth boxes
+    ({class_name, bbox}) of the same class (a box around the right object with
+    the wrong class is a miss). Most confident predictions match first.
+    """
     def _label(name) -> str:
         return (name or "").strip().lower()
 
-    gt_labels = [_label(gt.annotation_class.name) for gt in gt_annotations]
+    gt_labels = [_label(gt.get("class_name")) for gt in truth]
     matched_gt = set()
-    tp = 0
-    for pred in sorted(predictions, key=lambda p: p.get("confidence") or 0.0, reverse=True):
+    matches = {}
+    order = sorted(range(len(predictions)), key=lambda i: predictions[i].get("confidence") or 0.0, reverse=True)
+    for i in order:
+        pred = predictions[i]
         best_iou = 0.0
         best_gt_idx = -1
-        for idx, gt in enumerate(gt_annotations):
+        for idx, gt in enumerate(truth):
             if idx in matched_gt or gt_labels[idx] != _label(pred.get("class_name")):
                 continue
-            iou = _bbox_iou(pred.get("bbox"), gt.data)
+            iou = _bbox_iou(pred.get("bbox"), gt.get("bbox"))
             if iou > best_iou:
                 best_iou = iou
                 best_gt_idx = idx
 
         if best_iou >= iou_threshold and best_gt_idx >= 0:
-            tp += 1
             matched_gt.add(best_gt_idx)
-
-    fp = len(predictions) - tp
-    fn = len(gt_annotations) - len(matched_gt)
-    return tp, fp, fn
+            matches[i] = (best_gt_idx, best_iou)
+    return matches
 
 
 def _bbox_iou(pred_bbox, gt_bbox) -> float:
