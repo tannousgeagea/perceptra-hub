@@ -26,7 +26,8 @@ class ComputeProviderResponse(BaseModel):
     requires_user_credentials: bool
     is_active: bool
     available_instances: List[Dict[str, Any]]
-    
+    runs: List[str] = Field(default_factory=list, description="What it can run here: training, inference")
+
     class Config:
         from_attributes = True
 
@@ -47,6 +48,10 @@ class ComputeProfileCreateRequest(BaseModel):
         None,
         description="Provider credentials (encrypted at rest)"
     )
+    settings: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Provider settings that aren't secret (Kubernetes namespace, GPUs, …; see compute/runners.py)"
+    )
     is_default: bool = False
 
 
@@ -59,6 +64,7 @@ class ComputeProfileUpdateRequest(BaseModel):
     max_cost_per_hour: Optional[float] = Field(None, ge=0)
     max_training_hours: Optional[int] = Field(None, ge=1, le=168)
     user_credentials: Optional[Dict[str, Any]] = None
+    settings: Optional[Dict[str, Any]] = None
     is_active: Optional[bool] = None
     is_default: Optional[bool] = None
 
@@ -74,6 +80,7 @@ class ComputeProfileResponse(BaseModel):
     max_cost_per_hour: Optional[float]
     max_training_hours: int
     has_credentials: bool
+    settings: Dict[str, Any] = Field(default_factory=dict)
     is_active: bool
     is_default: bool
     created_at: datetime

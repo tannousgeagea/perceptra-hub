@@ -68,3 +68,23 @@ dropped.
 `/v1/reload` has no key, because the agent can't send one. It can only switch to
 a version the agent already downloaded. Keep port 8080 on the device's own
 network.
+
+## Batch jobs on a cluster or RunPod
+
+The same image runs the platform's inference jobs (model comparisons,
+auto-annotation, "Run model" on selected images) when an organization's compute
+profile is a Kubernetes cluster or RunPod. The platform starts one container
+per job, with `malumetrix-infer run-job`:
+
+| Setting | Meaning |
+|---|---|
+| `MALUMETRIX_URL` | The platform's address (its `PUBLIC_URL`) |
+| `MALUMETRIX_JOB_ID` | The job |
+| `MALUMETRIX_JOB_KEY` | A key valid for this job only |
+| `INFER_DEVICE` | `cuda` on GPU profiles (the `-gpu` image), else `cpu` |
+
+The container takes the job, downloads the model (checksum checked) and the
+images, sends the predictions in chunks and exits. If it dies, the platform
+starts a new one with a new key after five minutes; images already done aren't
+run again. Exit code 0: done (or cancelled); 1: the job failed, and the
+platform shows why; 2: wrong settings or key.

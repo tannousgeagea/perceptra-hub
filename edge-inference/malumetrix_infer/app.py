@@ -16,6 +16,9 @@ Settings (environment):
     INFER_DEVICE              auto (default), cuda or cpu
     INFER_SAMPLES             on (default) / off: offer frames to the agent's sampler
     INFER_API_KEY             if set, /v1/infer and /v1/models need "Authorization: Bearer <key>"
+
+`malumetrix-infer run-job` runs one inference job of the platform instead and
+exits: the platform starts it on a Kubernetes cluster or RunPod (job.py).
 """
 import io
 import logging
@@ -178,6 +181,11 @@ def create_app(data_dir: Optional[str] = None, agent_url: Optional[str] = None, 
 
 
 def main() -> None:
+    import sys
+    # `malumetrix-infer run-job`: one inference job of the platform, then exit (job.py)
+    if sys.argv[1:2] == ["run-job"]:
+        from .job import main as run_job
+        sys.exit(run_job())
     import uvicorn
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")

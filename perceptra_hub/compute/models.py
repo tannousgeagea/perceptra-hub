@@ -91,7 +91,15 @@ class ComputeProfile(models.Model):
         blank=True,
         help_text=_('Encrypted user credentials for cloud providers')
     )
-    
+
+    # Provider settings that aren't secret (compute/runners.py reads them), e.g.
+    # Kubernetes {"namespace", "gpus", "node_selector", …}, RunPod {"cloud", "gpu_count", …}
+    settings = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text=_('Non-secret provider settings: namespace, GPUs, image, …')
+    )
+
     # Training configuration
     default_instance_type = models.CharField(
         max_length=100,
@@ -544,6 +552,14 @@ class InferenceJob(models.Model):
         null=True, blank=True, db_index=True,
         help_text=_('The claim lapses at this time unless the executor renews it')
     )
+    # Jobs the hub launches on a cluster or a cloud service (compute/runners.py):
+    # the runner it started there, and the hash of the one-job key it was given
+    external_id = models.CharField(
+        max_length=500, blank=True, default='',
+        help_text=_('The runner on the provider: "<namespace>/<job name>" on Kubernetes, the pod id on RunPod')
+    )
+    runner_key_hash = models.CharField(max_length=64, blank=True, default='')
+    launched_at = models.DateTimeField(null=True, blank=True)
     attempts = models.PositiveSmallIntegerField(default=0)
     runtime = models.JSONField(
         default=dict, blank=True,

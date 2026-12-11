@@ -91,6 +91,8 @@ RUN pip3 install perceptra-seg
 # onnxruntime 1.23.2 is the newest built for Python 3.10 (1.24+ need 3.11); it reads ONNX IR <= 11,
 # and agent/batch_inference.py lowers the IR version of newer exports when their opset allows it.
 RUN pip3 install onnxruntime==1.23.2 perceptra-inference
+# Starting inference runners on organizations' Kubernetes clusters (compute/runners.py)
+RUN pip3 install "kubernetes>=29,<36"
 
 # upgrade everything
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -q -y \

@@ -164,11 +164,14 @@ class TrainingOrchestrator:
             except ComputeProfile.DoesNotExist:
                 raise ValueError(f"Compute profile {profile_id} not found or inactive")
         
-        # Try default profile
+        # Try default profile (among those that can train: a cluster or RunPod profile runs inference only)
+        from compute.runners import RUNS, TRAINING
+        trains = [t for t, what in RUNS.items() if TRAINING in what]
         profile = ComputeProfile.objects.filter(
             organization=self.organization,
             is_default=True,
-            is_active=True
+            is_active=True,
+            provider__provider_type__in=trains,
         ).select_related('provider').first()
         
         if profile:
@@ -178,7 +181,8 @@ class TrainingOrchestrator:
         # Fallback to any active profile
         profile = ComputeProfile.objects.filter(
             organization=self.organization,
-            is_active=True
+            is_active=True,
+            provider__provider_type__in=trains,
         ).select_related('provider').first()
         
         if profile:
@@ -193,7 +197,15 @@ class TrainingOrchestrator:
         session: TrainingSession
     ):
         """Validate profile configuration and limits"""
-        
+        from compute.runners import TRAINING, runs
+
+        # A cluster or RunPod profile runs inference jobs only (compute/runners.py)
+        if TRAINING not in runs(profile.provider.provider_type):
+            raise ValueError(
+                f"Compute profile '{profile.name}' uses {profile.provider.name}, which runs inference only; "
+                f"choose a profile with the platform's workers, an agent or a training cloud"
+            )
+
         # Check if credentials required and present
         if profile.provider.requires_user_credentials:
             if not profile.user_credentials:
