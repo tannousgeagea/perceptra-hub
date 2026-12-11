@@ -20,13 +20,10 @@ class SystemInfo(BaseModel):
     public_url_source: str = Field("", description='"setting" (PUBLIC_URL) or "browser"/"request": a guess')
     compute_agent_image: str
     edge_agent_image: str
-    hosted_inference: bool = Field(False, description="This server has a hosted inference endpoint (INFERENCE_SERVICE_URL)")
 
 
 @router.get("/system/info", response_model=SystemInfo)
 def system_info(request: Request, ctx: RequestContext = Depends(get_request_context)):
-    import os
-
     from django.conf import settings
     url, source = public_url(request)
     return SystemInfo(
@@ -35,5 +32,4 @@ def system_info(request: Request, ctx: RequestContext = Depends(get_request_cont
         public_url_source=source,
         compute_agent_image=f"{settings.COMPUTE_AGENT_IMAGE}:{settings.AGENT_IMAGE_TAG}",
         edge_agent_image=f"{settings.EDGE_AGENT_IMAGE}:{settings.AGENT_IMAGE_TAG}",
-        hosted_inference=bool(os.getenv("INFERENCE_SERVICE_URL", os.getenv("REMOTE_INFERENCE_URL", ""))),
     )

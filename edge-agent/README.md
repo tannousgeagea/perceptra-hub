@@ -174,11 +174,24 @@ JSON file (`--config` or `MALUMETRIX_CONFIG`), overridden by environment:
 | `local_api` | `MALUMETRIX_LOCAL_API` (`off` disables) | `127.0.0.1:7070` |
 | `keep_versions` | `MALUMETRIX_KEEP_VERSIONS` | 3 (at least 2) |
 | `ca_bundle` | `MALUMETRIX_CA_BUNDLE` | system CAs |
+| `serve_url` | `MALUMETRIX_SERVE_URL` | none (not a server) |
+| `serve_check_url` | `MALUMETRIX_SERVE_CHECK_URL` | from `notify_url` / `health_url` |
 | `models.<model_id>.*` | | per-model hooks |
 
 Anything that can reach the local API can read model paths and report
 health, so keep it on localhost unless your service runs in another
 container on a private network.
+
+### Servers
+
+Set `serve_url` when other applications call this device's inference service
+(an on-premise or cloud server rather than a camera box): the address they
+use, e.g. `http://10.0.4.12:8080`. The agent reports it with every heartbeat,
+together with whether the service answers `GET /v1/healthz` and whether
+`GET /v1/models` asks for an API key, and Fleet lists the device on each
+model's Deployment tab. The agent checks the service where it reaches it
+(`serve_check_url`, by default the service behind `notify_url`, e.g.
+`http://inference:8080`), not at `serve_url`.
 
 ## Send frames worth labelling
 

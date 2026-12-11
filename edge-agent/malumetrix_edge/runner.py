@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Optional
 
+from . import serving
 from .config import Config
 from .engine import Engine
 from .health import Health
@@ -45,6 +46,8 @@ class Runner:
         backlog = self.health.batch()
         payload = {"accepts": self.cfg.accepts, "health": snapshot, "health_backlog": backlog,
                    "models": self.engine.reports(),
+                   # Always sent ({} when not a server), so the platform drops an address no longer set
+                   "serving": serving.report(self.cfg),
                    "state_token": self.store.state.get("state_token") if self._have_desired else None,
                    "refresh": self.engine.needs_refresh}
         if time.monotonic() - self._hardware_at > HARDWARE_EVERY_S:

@@ -212,6 +212,12 @@ def heartbeat(device: Device, payload: dict, *, ip: Optional[str] = None, reques
             if at is None or timezone.is_naive(at) or not (oldest <= at <= now):
                 continue
             HealthSample.objects.update_or_create(device=device, at=_minute(at), defaults={"metrics": point.get("metrics") or {}})
+        serving = payload.get("serving")
+        if serving is not None:
+            # {} (or no url): the device serves no one; older agents send nothing and keep what's stored
+            device.endpoint_url = (serving.get("url") or "")[:500]
+            device.serving = ({k: serving.get(k) for k in ("healthy", "auth", "error")} | {"at": now.isoformat()}
+                              if device.endpoint_url else {})
         device.save()
         if payload.get("prediction_stats"):
             from fleet import field

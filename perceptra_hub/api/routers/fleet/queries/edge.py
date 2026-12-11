@@ -91,6 +91,21 @@ class PredictionSummary(BaseModel):
         return {str(k)[:80]: max(0, int(n)) for k, n in v.items()}
 
 
+class ServingReport(BaseModel):
+    """The device's inference service as other applications reach it. Empty: the device serves no one."""
+    url: Optional[str] = Field(None, max_length=500, description="MALUMETRIX_SERVE_URL: where applications call it")
+    healthy: Optional[bool] = Field(None, description="Its health check answered at the agent's last look")
+    auth: Optional[bool] = Field(None, description="It asks for an API key (INFER_API_KEY)")
+    error: Optional[str] = Field(None, max_length=300)
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, v):
+        if v and not v.lower().startswith(("http://", "https://")):
+            raise ValueError("serving.url must start with http:// or https://")
+        return v.rstrip("/") if v else v
+
+
 class HeartbeatIn(BaseModel):
     protocol: int = 1
     agent_version: str = Field("", max_length=40)
@@ -102,6 +117,8 @@ class HeartbeatIn(BaseModel):
     models: List[ModelReport] = Field(default_factory=list, max_length=50)
     prediction_stats: List[PredictionSummary] = Field(default_factory=list, max_length=48,
                                                       description="Hourly prediction summaries (POST /v1/predictions on the agent)")
+    serving: Optional[ServingReport] = Field(None, description="Agents that know about serving always send it ({} when not serving); "
+                                                               "older agents leave it out and the stored address stays")
     state_token: Optional[str] = Field(None, max_length=64, description="From the last answer; an unchanged state then gets a tiny reply")
     refresh: bool = Field(False, description="Ask for fresh download links even if nothing changed")
 
