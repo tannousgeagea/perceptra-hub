@@ -47,6 +47,10 @@ def device(d, now=None, *, detail=False):
         "health": {k: d.health.get(k) for k in HEALTH_SUMMARY_KEYS if k in (d.health or {})},
         "models": [device_model(dm) for dm in d.models.all()],
         "camera_count": len(d.cameras.all()),
+        # Where applications call it, when it's a server (None otherwise)
+        "serving": ({"url": d.endpoint_url, "healthy": (d.serving or {}).get("healthy"),
+                     "auth": (d.serving or {}).get("auth"), "error": (d.serving or {}).get("error"),
+                     "checked_at": (d.serving or {}).get("at")} if d.endpoint_url else None),
     }
     if detail:
         out.update({

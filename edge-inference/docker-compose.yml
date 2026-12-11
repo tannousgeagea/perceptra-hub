@@ -21,6 +21,9 @@ services:
       MALUMETRIX_HEALTH_TIMEOUT: "120"
       # Reachable by the inference service on this compose network only (no port published)
       MALUMETRIX_LOCAL_API: 0.0.0.0:7070
+      # A server, called by other applications: the address they use. The agent reports it
+      # (and whether the service answers), and Fleet lists the device where its models are served.
+      # MALUMETRIX_SERVE_URL: http://10.0.4.12:8080
 
   inference:
     image: tannousgeagea/perceptra-edge-inference:${TAG:-latest}
@@ -34,6 +37,8 @@ services:
       - malumetrix-data:/var/lib/malumetrix:ro
     environment:
       MALUMETRIX_AGENT_URL: http://edge-agent:7070
+      # Applications then send "Authorization: Bearer <key>" (recommended for a server)
+      # INFER_API_KEY: <a long random string>
     ports:
       - "8080:8080"
 

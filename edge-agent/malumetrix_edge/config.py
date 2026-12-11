@@ -12,10 +12,16 @@ Settings: a JSON file, overridden by environment variables (handy in Docker).
       "health_timeout_s": 60,
       "local_api": "127.0.0.1:7070",
       "keep_versions": 3,
+      "serve_url": "http://10.0.4.12:8080",
       "models": {"<model_id>": {"reload_command": "systemctl reload line2-detector"}}
     }
 
 Every hook can be set per model under "models"; the top level is the default.
+
+serve_url makes the device a server: the address other applications call its
+inference service at. The agent reports it, with how the service answers its
+checks (serve_check_url; by default the service behind notify_url), so Fleet
+can list where each model is served.
 """
 import json
 import os
@@ -38,6 +44,8 @@ ENV = {
     "keep_versions": "MALUMETRIX_KEEP_VERSIONS",
     "ca_bundle": "MALUMETRIX_CA_BUNDLE",
     "request_timeout_s": "MALUMETRIX_REQUEST_TIMEOUT",
+    "serve_url": "MALUMETRIX_SERVE_URL",          # where applications call this device's inference service
+    "serve_check_url": "MALUMETRIX_SERVE_CHECK_URL",  # that service as the agent reaches it (default: from notify_url)
 }
 
 
@@ -55,6 +63,8 @@ class Config:
     keep_versions: int = 3
     ca_bundle: Optional[str] = None
     request_timeout_s: int = 30
+    serve_url: Optional[str] = None
+    serve_check_url: Optional[str] = None
     models: Dict[str, dict] = field(default_factory=dict)
 
     @property

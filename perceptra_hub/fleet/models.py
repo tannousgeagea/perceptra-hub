@@ -66,6 +66,13 @@ class Device(models.Model):
     hardware = models.JSONField(default=dict, blank=True)
     accepts = models.JSONField(default=list, blank=True, help_text="Model formats the device can load, best first")
     health = models.JSONField(default=dict, blank=True, help_text="The latest health report")
+    # A device whose inference service other applications call (a "server"): the
+    # address it reports (MALUMETRIX_SERVE_URL on the device), and how that service
+    # answered the agent's last check. Empty: it serves no one but itself.
+    endpoint_url = models.CharField(max_length=500, blank=True, default='',
+                                    help_text="Where applications call this device's inference service")
+    serving = models.JSONField(default=dict, blank=True,
+                               help_text="The agent's last check of the inference service: healthy, auth, error, at")
 
     poll_seconds = models.PositiveIntegerField(null=True, blank=True, help_text="Heartbeat interval; empty uses the default")
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')

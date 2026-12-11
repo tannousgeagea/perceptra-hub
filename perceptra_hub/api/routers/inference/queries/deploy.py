@@ -1,13 +1,14 @@
 """
-Deploy / undeploy a trained ModelVersion to the perceptra-inference service.
+Promote a trained ModelVersion in the model registry, or retire it.
 
-POST /api/v1/model-versions/{version_id}/deploy   → deploy to staging or production
-POST /api/v1/model-versions/{version_id}/undeploy → retire from inference service
+POST /api/v1/model-versions/{version_id}/deploy   → staging or production
+POST /api/v1/model-versions/{version_id}/undeploy → retired
+
+Registry only: devices and servers get a version through Fleet ("Deploy to devices").
 """
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from typing import Optional
 
 from api.dependencies import RequestContext, get_request_context
 from inferences.orchestrator import InferenceOrchestrator
@@ -19,7 +20,6 @@ router = APIRouter()
 
 class DeployRequest(BaseModel):
     target_env: str = "production"   # "staging" | "production"
-    class_names: Optional[list[str]] = None
 
 
 class DeployResponse(BaseModel):
@@ -53,12 +53,9 @@ def deploy_model_version(
         deployment = orchestrator.deploy(
             target_env=body.target_env,
             user=user,
-            class_names=body.class_names,
         )
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
-    except RuntimeError as e:
-        raise HTTPException(status_code=502, detail=str(e))
 
     return DeployResponse(
         version_id=version_id,
@@ -85,10 +82,6 @@ def undeploy_model_version(
         raise HTTPException(status_code=404, detail="Model version not found")
     require_project_permission(ctx, model_version.model.project, "manage", "Undeploying a model")
 
-    try:
-        orchestrator = InferenceOrchestrator(model_version)
-        orchestrator.undeploy(user=user)
-    except RuntimeError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+    InferenceOrchestrator(model_version).undeploy(user=user)
 
     return {"version_id": version_id, "deployment_status": model_version.deployment_status}
