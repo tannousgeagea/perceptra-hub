@@ -18,6 +18,7 @@ import secrets
 from asgiref.sync import sync_to_async
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request
 
+from compute import runners
 from api.routers.agent.queries.inference_jobs import (
     ChunkAck, Completion, ImageToRun, InferenceJobPayload, ModelPackage, NextImages, ResultsChunk,
 )
@@ -30,10 +31,9 @@ router = APIRouter(prefix="/runners/inference-jobs")
 async def authenticate_inference_runner(job_id: str = Path(..., max_length=255),
                                         authorization: str = Header("")) -> str:
     """The runner's one-job key, once it matches the job's (401 otherwise)."""
-    from compute import runners
     from compute.models import InferenceJob
 
-    key = authorization.removeprefix("Bearer ").strip() if authorization.startswith("Bearer ") else ""
+    key =authorization.removeprefix("Bearer ").strip() if authorization.startswith("Bearer ") else ""
     if not key:
         raise HTTPException(401, "Send Authorization: Bearer <the job's key>")
 
@@ -62,7 +62,7 @@ async def claim_inference_job(job_id: str, request: Request, key: str = Depends(
             raise HTTPException(409 if why == "taken" else 401,
                                 "The job isn't waiting for a runner any more" if why == "taken" else "Not a key for this job")
         try:
-            model = jobs.model_payload(job, _base(request))
+            model = jobs.model_payload(job, _base(request), runners.platform_url(job))
         except Exception as e:
             # The version can't be run anywhere: nothing for this runner to do
             jobs.finish(job, error=str(e))
@@ -88,7 +88,7 @@ async def next_runner_images(job_id: str, request: Request, limit: int = Query(1
         job = jobs.runner_job(job_id, key)
         if job is None:
             return NextImages(cancelled=True)
-        images = jobs.next_images(job, limit, _base(request))
+        images = jobs.next_images(job, limit, _base(request), runners.platform_url(job))
         return NextImages(images=[ImageToRun(**i) for i in images], remaining=len(jobs.remaining_ids(job)))
 
     return await _next()

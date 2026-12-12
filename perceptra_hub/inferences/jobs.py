@@ -135,23 +135,27 @@ def package(model_version):
     return art
 
 
-def file_url(profile, key: str, request_base: str = "") -> str:
-    """A short-lived link an executor can download from (local storage too)."""
+def file_url(profile, key: str, request_base: str = "", base: str = "") -> str:
+    """
+    A short-lived link an executor can download from (local storage too). `base`:
+    the platform's address as this executor reaches it, used as is (a cluster's
+    runner may reach it at an internal address); else PUBLIC_URL or the request's.
+    """
     from fleet import artifacts
     from storage.services import get_local_media_url, get_storage_adapter_for_profile
 
     if profile.backend == "local":
         url = get_local_media_url(f"{profile.config['base_path']}/{key}")
-        return artifacts.public_base_url(request_base) + url if url.startswith("/") else url
+        return (base.rstrip("/") or artifacts.public_base_url(request_base)) + url if url.startswith("/") else url
     adapter = get_storage_adapter_for_profile(profile)
     return adapter.generate_presigned_url(key, expiration=int(artifacts.URL_TTL.total_seconds()), method="GET").url
 
 
-def model_payload(job, request_base: str = "") -> dict:
+def model_payload(job, request_base: str = "", base: str = "") -> dict:
     art = package(job.model_version)
     return {
         "format": art.format,
-        "url": file_url(job.model_version.storage_profile, art.storage_key, request_base),
+        "url": file_url(job.model_version.storage_profile, art.storage_key, request_base, base),
         "sha256": art.sha256,
         "size_bytes": art.size_bytes,
         "manifest": art.manifest,
@@ -237,7 +241,7 @@ def launch(job_id: str, hub_url: str = "") -> Optional[str]:
         runner = runners.for_profile(job.compute_profile, job.provider)
         if old:
             _stop_quietly(runner, old)
-        url = hub_url or public_url()[0]
+        url = hub_url or runners.platform_url(job) or public_url()[0]
         if not url:
             raise runners.LaunchError("The platform's public address isn't set (PUBLIC_URL), so a runner "
                                       "couldn't reach it")
@@ -251,7 +255,12 @@ def launch(job_id: str, hub_url: str = "") -> Optional[str]:
         logger.warning("inference job %s: no runner on %s: %s", job.job_id, job.provider.name, e)
         _runner_failed(job, str(e))
         return None
-    InferenceJob.objects.filter(pk=job.pk).update(external_id=external_id)
+    # Keep it only while the job still waits for this runner (its key): it may have been
+    # cancelled or moved meanwhile, and then the runner just started has nothing to do
+    if not InferenceJob.objects.filter(pk=job.pk, status="pending", runner_key_hash=digest).update(external_id=external_id):
+        logger.info("inference job %s changed while its runner started; stopping %s", job.job_id, external_id)
+        _stop_quietly(runner, external_id)
+        return None
     logger.info("inference job %s: runner %s started on %s", job.job_id, external_id, job.provider.name)
     return external_id
 
@@ -376,7 +385,7 @@ def remaining_ids(job) -> List[int]:
     return [i for i in job.image_ids if i not in done]
 
 
-def next_images(job, limit: int = CHUNK, request_base: str = "") -> List[dict]:
+def next_images(job, limit: int = CHUNK, request_base: str = "", base: str = "") -> List[dict]:
     """The next images to run, with download links; renews the claim."""
     from projects.models import ProjectImage
 
@@ -389,7 +398,7 @@ def next_images(job, limit: int = CHUNK, request_base: str = "") -> List[dict]:
         if pi is None:
             continue
         image = pi.image
-        out.append({"project_image_id": i, "url": file_url(image.storage_profile, image.storage_key, request_base)})
+        out.append({"project_image_id": i, "url": file_url(image.storage_profile, image.storage_key, request_base, base)})
     renew(job)
     return out
 
@@ -477,13 +486,20 @@ def sweep(now=None) -> dict:
 
     now = now or timezone.now()
     out = {"requeued": 0, "failed": 0, "moved": 0}
-    for job in InferenceJob.objects.filter(status="running", lease_expires_at__lt=now).select_related("provider"):
+    for job in (InferenceJob.objects.filter(status="running", lease_expires_at__lt=now)
+                .select_related("provider", "compute_profile")):
         if job.attempts >= InferenceJob.MAX_ATTEMPTS:
             finish(job, error=f"The executor stopped responding {job.attempts} times")
             out["failed"] += 1
             continue
+        reset = {}
+        if job.provider and runners.launches(job.provider.provider_type):
+            # Its runner stopped responding: stop it and forget it, so the job counts as being
+            # launched (not as a waiting job whose runner failed) until the new runner starts
+            stop_runner(job)
+            reset = {"external_id": "", "runner_key_hash": "", "launched_at": now}
         n = InferenceJob.objects.filter(pk=job.pk, status="running", lease_expires_at__lt=now).update(
-            status="pending", agent=None, lease_expires_at=None)
+            status="pending", agent=None, lease_expires_at=None, **reset)
         if n:
             out["requeued"] += 1
             _dispatch(job)
@@ -520,14 +536,13 @@ def _check_runners(now) -> dict:
     waiting = (InferenceJob.objects.filter(status="pending", provider__provider_type__in=list(runners.RUNNERS))
                .select_related("provider", "compute_profile"))
     for job in waiting:
-        if not job.launched_at:
-            # The launch message was lost (worker restart): launch again
-            if job.created_at < now - timedelta(minutes=2):
+        if not job.external_id:
+            # Not launched yet, or being launched (also after a requeue); a launch message that
+            # got lost (worker restart) is sent again
+            if (job.launched_at or job.created_at) < now - timedelta(minutes=2):
                 _dispatch(job)
                 out["launched"] += 1
             continue
-        if not job.external_id:
-            continue  # being launched right now
         try:
             state = runners.for_profile(job.compute_profile, job.provider).state(job.external_id)
         except Exception as e:

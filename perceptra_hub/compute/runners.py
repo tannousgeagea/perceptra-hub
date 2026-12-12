@@ -12,7 +12,8 @@ is only asked whether the runner started, and why not.
     kubernetes   a batch/v1 Job in the namespace of the profile's cluster
                  credentials: {"kubeconfig": "<YAML>"} or {"api_server", "token", "ca_cert"?}
                  settings:    namespace, gpus, cpu, memory, node_selector, tolerations,
-                              image_pull_secret, service_account, image, timeout_minutes
+                              image_pull_secret, service_account, image, timeout_minutes,
+                              platform_url (the platform as the pods reach it; default PUBLIC_URL)
     runpod       a pod that terminates itself when the job ends (REST API v2)
                  credentials: {"runpod_api_key"}
                  instance:    the profile's instance type: a GPU type id
@@ -395,7 +396,7 @@ RUNNERS = {"kubernetes": KubernetesRunner, "runpod": RunPodRunner}
 _SETTINGS = {
     "kubernetes": {"namespace": str, "gpus": int, "cpu": str, "memory": str, "node_selector": dict,
                    "tolerations": list, "image_pull_secret": str, "service_account": str, "image": str,
-                   "timeout_minutes": int},
+                   "timeout_minutes": int, "platform_url": str},
     "runpod": {"gpu_count": int, "cloud": str, "cpu_flavor": str, "vcpus": int, "disk_gb": int, "image": str},
 }
 
@@ -429,7 +430,18 @@ def clean_settings(provider_type: str, raw: Optional[dict]) -> dict:
     if provider_type == "kubernetes" and out.get("namespace") and not re.match(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
                                                                               out["namespace"]):
         raise ValueError("'namespace' isn't a valid Kubernetes namespace name")
+    if out.get("platform_url"):
+        if not re.match(r"^https?://[^/\s]+", out["platform_url"]):
+            raise ValueError("'platform_url' must be an http(s) address, e.g. http://malumetrix.ml.svc:8080")
+        out["platform_url"] = out["platform_url"].rstrip("/")
     return out
+
+
+def platform_url(job) -> str:
+    """The platform's address as the job's runner reaches it: the profile's own (a cluster may
+    reach it at an internal address), else '' (then PUBLIC_URL)."""
+    profile = getattr(job, "compute_profile", None)
+    return str(((profile.settings if profile else None) or {}).get("platform_url") or "")
 
 
 def launches(provider_type: str) -> bool:
