@@ -130,13 +130,15 @@ class Models:
             raise ModelError(f"No model.onnx for this version (found {others or 'nothing'})")
         _check_manifest(manifest, model_file)
 
-        from perceptra_inference.backends.onnx_yolo import YOLOOnnxBackend
         from perceptra_inference.exceptions import ModelLoadError
+        from .onnx_ir import load_backend
         with self._loading:
             t0 = time.perf_counter()
-            backend = YOLOOnnxBackend(model_file.read_bytes(), manifest["classes"], device=self.device)
             try:
-                backend.load()
+                # Retried with a lowered IR version when this ONNX Runtime refuses only that
+                backend, lowered_from = load_backend(model_file.read_bytes(), manifest["classes"], self.device)
+                if lowered_from:
+                    log.info("%s: model IR version %s lowered for this ONNX Runtime", version_id, lowered_from)
                 input_hw = _self_test(backend, len(manifest["classes"]))
             except ModelLoadError as e:
                 raise ModelError(str(e))

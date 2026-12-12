@@ -92,16 +92,29 @@ class Command(BaseCommand):
             {
                 'name': 'RunPod',
                 'provider_type': 'runpod',
-                'description': 'On-demand GPU cloud with competitive pricing',
+                'description': 'On-demand GPU cloud: a pod per inference job, terminated when it ends',
                 'requires_user_credentials': True,
-                # Hidden: there is no RunPod adapter in compute/adapters.py yet,
-                # so a RunPod profile could never run a job. Activate with the adapter.
-                'is_active': False,
+                # Inference jobs only (compute/runners.py); training has no RunPod adapter
+                'is_active': True,
+                'system_config': {},
+                # The names are RunPod's GPU type ids ("cpu": a CPU pod); costs are indicative
+                'available_instances': [
+                    {'name': 'NVIDIA GeForce RTX 4090', 'vcpus': 16, 'memory_gb': 48, 'gpu_type': 'NVIDIA RTX 4090', 'gpu_count': 1, 'cost_per_hour': 0.69},
+                    {'name': 'NVIDIA GeForce RTX 3090', 'vcpus': 8, 'memory_gb': 24, 'gpu_type': 'NVIDIA RTX 3090', 'gpu_count': 1, 'cost_per_hour': 0.44},
+                    {'name': 'NVIDIA RTX A5000', 'vcpus': 8, 'memory_gb': 24, 'gpu_type': 'NVIDIA RTX A5000', 'gpu_count': 1, 'cost_per_hour': 0.27},
+                    {'name': 'cpu', 'vcpus': 4, 'memory_gb': 8, 'gpu_count': 0, 'cost_per_hour': 0.10},
+                ],
+            },
+            {
+                'name': 'Kubernetes Cluster',
+                'provider_type': 'kubernetes',
+                'description': 'Your own cluster: a Job per inference job, with your kubeconfig or a service account token',
+                'requires_user_credentials': True,
+                # Inference jobs only (compute/runners.py); GPUs, namespace, … are the profile's settings
+                'is_active': True,
                 'system_config': {},
                 'available_instances': [
-                    {'name': 'RTX 3090', 'vcpus': 8, 'memory_gb': 24, 'gpu_type': 'NVIDIA RTX 3090', 'gpu_count': 1, 'cost_per_hour': 0.44},
-                    {'name': 'RTX 4090', 'vcpus': 16, 'memory_gb': 48, 'gpu_type': 'NVIDIA RTX 4090', 'gpu_count': 1, 'cost_per_hour': 0.69},
-                    {'name': 'A100 80GB', 'vcpus': 32, 'memory_gb': 128, 'gpu_type': 'NVIDIA A100 80GB', 'gpu_count': 1, 'cost_per_hour': 1.99},
+                    {'name': 'cluster', 'vcpus': 0, 'memory_gb': 0, 'gpu_count': 0, 'cost_per_hour': 0.0},
                 ],
             },
             {

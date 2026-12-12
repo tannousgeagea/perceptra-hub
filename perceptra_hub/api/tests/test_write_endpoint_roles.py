@@ -36,6 +36,7 @@ AUTH_ONLY_DEPENDENCIES = {
     "get_project_context",
     "get_project_context_including_inactive",
     "authenticate_agent_from_header",
+    "authenticate_inference_runner",
 }
 
 # What counts as a role check: require_*(...) helpers and ProjectContext /
@@ -78,6 +79,10 @@ NO_ROLE_NEEDED = {
     ("POST", "/edge/samples/{sample_id}/done"): "device key; only the calling device's own sample, into the model's project",
     ("POST", "/agents/inference-jobs/{job_id}/predictions"): "agent credentials; only the job running on this agent",
     ("POST", "/agents/inference-jobs/{job_id}/complete"): "agent credentials; only the job running on this agent",
+    # Runners the hub starts on a cluster or RunPod: a key valid for one job only
+    ("POST", "/runners/inference-jobs/{job_id}/claim"): "the one-job key; takes only that job, while it waits",
+    ("POST", "/runners/inference-jobs/{job_id}/predictions"): "the one-job key; only that job, while it runs here",
+    ("POST", "/runners/inference-jobs/{job_id}/complete"): "the one-job key; only that job, while it runs here",
 }
 
 

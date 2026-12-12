@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Depends, status
 from pydantic import BaseModel, Field
 from datetime import datetime
 
+from compute import runners
 from compute.models import ComputeProfile, ComputeProvider, ComputeFallback
 from api.dependencies import get_request_context, RequestContext
 from api.routers.compute.schemas import (
@@ -84,6 +85,11 @@ def create_compute_profile(
             detail=f"Provider '{provider.name}' requires user credentials"
         )
     
+    try:
+        provider_settings = runners.clean_settings(provider.provider_type, data.settings)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
     # Encrypt credentials if provided
     encrypted_credentials = {}
     if data.user_credentials:
@@ -106,6 +112,7 @@ def create_compute_profile(
         max_cost_per_hour=data.max_cost_per_hour,
         max_training_hours=data.max_training_hours,
         user_credentials=encrypted_credentials,
+        settings=provider_settings,
         is_default=data.is_default,
         created_by=ctx.user
     )
@@ -154,7 +161,12 @@ def update_profile(
         profile.is_active = data.is_active
     if data.is_default is not None:
         profile.is_default = data.is_default
-    
+    if data.settings is not None:
+        try:
+            profile.settings = runners.clean_settings(profile.provider.provider_type, data.settings)
+        except ValueError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
     # Update credentials if provided
     if data.user_credentials is not None:
         cipher = Fernet(settings.COMPUTE_CREDENTIALS_KEY.encode())
@@ -195,7 +207,8 @@ def serialize_provider(provider: ComputeProvider) -> dict:
         "description": provider.description,
         "requires_user_credentials": provider.requires_user_credentials,
         "is_active": provider.is_active,
-        "available_instances": provider.available_instances
+        "available_instances": provider.available_instances,
+        "runs": runners.runs(provider.provider_type),
     }
 
 
@@ -211,6 +224,7 @@ def serialize_profile(profile: ComputeProfile) -> dict:
         "max_cost_per_hour": float(profile.max_cost_per_hour) if profile.max_cost_per_hour else None,
         "max_training_hours": profile.max_training_hours,
         "has_credentials": bool(profile.user_credentials),
+        "settings": profile.settings or {},
         "is_active": profile.is_active,
         "is_default": profile.is_default,
         "created_at": profile.created_at,
@@ -365,15 +379,29 @@ def _require_org_admin(ctx: RequestContext, what: str) -> None:
                             detail=f"Only organization admins can {what}")
 
 
-async def _test_provider(provider: ComputeProvider, credentials: Optional[Dict[str, Any]], organization) -> Dict[str, Any]:
+async def _test_provider(provider: ComputeProvider, credentials: Optional[Dict[str, Any]], organization,
+                         settings: Optional[Dict[str, Any]] = None, instance_type: str = "") -> Dict[str, Any]:
     """
     A real connection test, by provider type:
     - on-premise agents: are any of the organization's agents online?
     - platform GPU/CPU: runs on this server, nothing to test (tested=False)
+    - a cluster or RunPod: what the hub does to start a runner (list Jobs in the
+      namespace, read pods), with the profile's settings
     - cloud providers: call the provider with the credentials
     Returns {tested, valid, message}.
     """
     from compute.adapters import get_adapter_for_provider
+
+    if runners.launches(provider.provider_type):
+        if not credentials:
+            return {"tested": False, "valid": False, "message": "Enter the provider's credentials first."}
+        try:
+            clean = runners.clean_settings(provider.provider_type, settings)
+        except ValueError as e:
+            return {"tested": False, "valid": False, "message": str(e)}
+        runner = runners.for_credentials(provider.provider_type, credentials, clean, instance_type)
+        result = await sync_to_async(runner.test)()
+        return {"tested": True, "valid": bool(result.get("valid")), "message": result.get("message") or ""}
 
     if provider.provider_type == 'on-premise-agent':
         credentials = {'organization_id': str(organization.org_id)}
@@ -394,6 +422,8 @@ async def _test_provider(provider: ComputeProvider, credentials: Optional[Dict[s
 
 class ProviderTestRequest(BaseModel):
     credentials: Dict[str, Any] = Field(default_factory=dict)
+    settings: Dict[str, Any] = Field(default_factory=dict)
+    instance_type: str = ""
 
 
 @router.post("/providers/{provider_id}/validate")
@@ -410,7 +440,7 @@ async def validate_provider_credentials(
     provider = await sync_to_async(ComputeProvider.objects.filter(id=provider_id, is_active=True).first)()
     if provider is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Compute provider not found")
-    return await _test_provider(provider, data.credentials, ctx.organization)
+    return await _test_provider(provider, data.credentials, ctx.organization, data.settings, data.instance_type)
 
 
 @router.get("/profiles/{profile_id}/validate")
@@ -438,7 +468,8 @@ async def validate_profile_credentials(
         except Exception:
             return {"tested": False, "valid": False,
                     "message": "The saved credentials can't be read; save them again."}
-    return await _test_provider(provider, credentials, ctx.organization)
+    return await _test_provider(provider, credentials, ctx.organization, profile.settings,
+                                profile.default_instance_type)
         
 @router.get("/recommendations")
 async def get_training_recommendations(

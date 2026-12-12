@@ -4,8 +4,9 @@ workers (queue "inference"), with the same runtime as the agents and devices
 (agent/batch_inference.py). It reads files straight from storage; it goes
 through inferences/jobs.py like any executor (claim, chunks, finish).
 
-Also the sweep (beat, every minute) that requeues lapsed claims and moves jobs
-no agent picked up.
+Also the sweep (beat, every minute) that requeues lapsed claims, moves jobs
+no agent picked up and checks the runners started on a cluster or RunPod, and
+the tasks that start and stop those runners.
 """
 import logging
 import os
@@ -73,3 +74,21 @@ def run_inference_job(job_id: str):
 def inference_sweep():
     from inferences import jobs
     return jobs.sweep()
+
+
+@shared_task(name="activity:inference_launch_runner")
+def launch_inference_runner(job_id: str):
+    """Start the runner of a job routed to a cluster or RunPod (compute/runners.py)."""
+    from inferences import jobs
+    return {"job_id": job_id, "runner": jobs.launch(job_id)}
+
+
+@shared_task(name="activity:inference_stop_runner")
+def stop_inference_runner(job_id: str):
+    """Stop the runner of a job that ended (best effort; a finished runner has exited already)."""
+    from compute.models import InferenceJob
+    from inferences import jobs
+    job = InferenceJob.objects.select_related("provider", "compute_profile").filter(job_id=job_id).first()
+    if job is not None:
+        jobs.stop_runner(job)
+    return {"job_id": job_id}

@@ -55,6 +55,10 @@ def _where(provider, agent=None) -> dict:
         return {"kind": "platform", "label": "The platform's GPU workers"}
     if provider.provider_type in jobs.PLATFORM:
         return {"kind": "platform", "label": "The platform's CPU workers"}
+    if provider.provider_type == "kubernetes":
+        return {"kind": "cluster", "label": "Your Kubernetes cluster"}
+    if provider.provider_type == "runpod":
+        return {"kind": "cloud", "label": "RunPod"}
     return {"kind": "other", "label": provider.name}
 
 

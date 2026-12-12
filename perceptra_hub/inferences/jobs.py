@@ -9,9 +9,12 @@ the profile's provider, then its fallbacks. Supported now:
 
     on-premise-agent   any online agent of the organization fetches the job
     platform-cpu/-gpu  the platform's inference workers (Celery queue "inference")
+    kubernetes, runpod the hub starts a runner there for the job (compute/runners.py),
+                       which runs it with a key valid for that job only
 
 and, unless INFERENCE_PLATFORM_FALLBACK=false, the platform's CPU workers as the
-last resort, so versions can be compared even with no agent online.
+last resort, so versions can be compared even with no agent online, and when a
+runner can't be started (the reason is kept in the job's result summary).
 
 Lifecycle (InferenceJob):
 
@@ -34,10 +37,13 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from compute import runners
+
 logger = logging.getLogger(__name__)
 
 LEASE = timedelta(minutes=5)         # a claim lapses unless renewed within this
 AGENT_WAIT = timedelta(minutes=10)   # a job waiting this long with no agent online moves to the platform
+LAUNCH_WAIT = timedelta(minutes=15)  # a launched runner that hasn't claimed its job by then is stopped
 CHUNK = 16                           # images handed out per request
 PLATFORM_FALLBACK = os.getenv("INFERENCE_PLATFORM_FALLBACK", "true").lower() not in ("0", "false", "no")
 
@@ -76,7 +82,10 @@ def pick_compute(organization, profile_id: Optional[str] = None) -> Tuple[object
         if profile is None:
             raise NoCompute(f"Compute profile {profile_id} not found or inactive")
     else:
-        profile = profiles.filter(is_default=True).first() or profiles.first()
+        # The default among the profiles that can run inference (a training-only cloud can't)
+        infers = profiles.filter(provider__provider_type__in=[t for t, what in runners.RUNS.items()
+                                                              if runners.INFERENCE in what])
+        profile = infers.filter(is_default=True).first() or infers.first() or profiles.filter(is_default=True).first()
 
     candidates = []
     if profile is not None:
@@ -90,7 +99,12 @@ def pick_compute(organization, profile_id: Optional[str] = None) -> Tuple[object
             return profile, provider
         if provider.provider_type in PLATFORM:
             return profile, provider
-        # Clusters and cloud services run training only for now
+        # A cluster or RunPod: the hub starts a runner with the profile's credentials,
+        # so only as the profile's own provider (fallbacks have no credentials of their own)
+        if runners.launches(provider.provider_type) and provider.pk == profile.provider_id \
+                and (profile.user_credentials or {}).get("encrypted"):
+            return profile, provider
+        # The other cloud services run training only
 
     fallback = _platform_cpu() if PLATFORM_FALLBACK else None
     if fallback is not None:
@@ -99,7 +113,7 @@ def pick_compute(organization, profile_id: Optional[str] = None) -> Tuple[object
         raise NoCompute("No agent of this organization is online, and the platform's workers are turned off "
                         "for inference. Start an agent, or allow the platform's workers.")
     raise NoCompute("No compute can run inference: add a compute profile with an on-premise agent, "
-                    "or allow the platform's workers.")
+                    "a Kubernetes cluster or RunPod, or allow the platform's workers.")
 
 
 # ── The model package (the same files and checksums Fleet sends devices) ──────
@@ -121,23 +135,27 @@ def package(model_version):
     return art
 
 
-def file_url(profile, key: str, request_base: str = "") -> str:
-    """A short-lived link an executor can download from (local storage too)."""
+def file_url(profile, key: str, request_base: str = "", base: str = "") -> str:
+    """
+    A short-lived link an executor can download from (local storage too). `base`:
+    the platform's address as this executor reaches it, used as is (a cluster's
+    runner may reach it at an internal address); else PUBLIC_URL or the request's.
+    """
     from fleet import artifacts
     from storage.services import get_local_media_url, get_storage_adapter_for_profile
 
     if profile.backend == "local":
         url = get_local_media_url(f"{profile.config['base_path']}/{key}")
-        return artifacts.public_base_url(request_base) + url if url.startswith("/") else url
+        return (base.rstrip("/") or artifacts.public_base_url(request_base)) + url if url.startswith("/") else url
     adapter = get_storage_adapter_for_profile(profile)
     return adapter.generate_presigned_url(key, expiration=int(artifacts.URL_TTL.total_seconds()), method="GET").url
 
 
-def model_payload(job, request_base: str = "") -> dict:
+def model_payload(job, request_base: str = "", base: str = "") -> dict:
     art = package(job.model_version)
     return {
         "format": art.format,
-        "url": file_url(job.model_version.storage_profile, art.storage_key, request_base),
+        "url": file_url(job.model_version.storage_profile, art.storage_key, request_base, base),
         "sha256": art.sha256,
         "size_bytes": art.size_bytes,
         "manifest": art.manifest,
@@ -184,14 +202,101 @@ def submit(model_version, project_images: Iterable, purpose: str, *, user=None, 
 
 
 def _dispatch(job) -> None:
-    """Platform jobs go to the inference workers; agents fetch theirs."""
-    if job.provider and job.provider.provider_type in PLATFORM:
-        job_id = job.job_id
-
+    """Platform jobs go to the inference workers; a cluster or RunPod gets a runner; agents fetch theirs."""
+    ptype = job.provider.provider_type if job.provider else ""
+    job_id = job.job_id
+    if ptype in PLATFORM:
         def send():
             from api.tasks.inference_jobs import run_inference_job
             run_inference_job.apply_async(kwargs={"job_id": job_id}, queue="inference")
         transaction.on_commit(send)
+    elif runners.launches(ptype):
+        def send_launch():
+            # Talks to the provider: not in the request that created the job
+            from api.tasks.inference_jobs import launch_inference_runner
+            launch_inference_runner.apply_async(kwargs={"job_id": job_id}, queue="activity")
+        transaction.on_commit(send_launch)
+
+
+# ── Runners the hub starts (a cluster, RunPod) ───────────────────────────────
+
+def launch(job_id: str, hub_url: str = "") -> Optional[str]:
+    """
+    Start a runner for a waiting job, with a new one-job key (a runner started
+    earlier for it is stopped and its key stops working). Returns the runner's
+    id on the provider; None if the job isn't waiting for a runner any more.
+    When the provider can't start one, the job moves to the platform's workers
+    (or fails) with the reason.
+    """
+    from compute.models import InferenceJob
+    from common_utils.public_url import public_url
+
+    job = InferenceJob.objects.select_related("provider", "compute_profile").filter(job_id=job_id).first()
+    if job is None or job.status != "pending" or not job.provider or not runners.launches(job.provider.provider_type):
+        return None
+    old = job.external_id
+    try:
+        if job.compute_profile is None:
+            raise runners.LaunchError("The job has no compute profile to take the credentials from")
+        runner = runners.for_profile(job.compute_profile, job.provider)
+        if old:
+            _stop_quietly(runner, old)
+        url = hub_url or runners.platform_url(job) or public_url()[0]
+        if not url:
+            raise runners.LaunchError("The platform's public address isn't set (PUBLIC_URL), so a runner "
+                                      "couldn't reach it")
+        key, digest = runners.new_key()
+        gpu = runner.gpu
+        # The key is valid before the runner starts: store its hash first
+        InferenceJob.objects.filter(pk=job.pk, status="pending").update(
+            runner_key_hash=digest, external_id="", launched_at=timezone.now())
+        external_id = runner.launch(job.job_id, runners.runner_env(url, job.job_id, key, gpu))
+    except runners.LaunchError as e:
+        logger.warning("inference job %s: no runner on %s: %s", job.job_id, job.provider.name, e)
+        _runner_failed(job, str(e))
+        return None
+    # Keep it only while the job still waits for this runner (its key): it may have been
+    # cancelled or moved meanwhile, and then the runner just started has nothing to do
+    if not InferenceJob.objects.filter(pk=job.pk, status="pending", runner_key_hash=digest).update(external_id=external_id):
+        logger.info("inference job %s changed while its runner started; stopping %s", job.job_id, external_id)
+        _stop_quietly(runner, external_id)
+        return None
+    logger.info("inference job %s: runner %s started on %s", job.job_id, external_id, job.provider.name)
+    return external_id
+
+
+def _stop_quietly(runner, external_id: str) -> None:
+    try:
+        runner.stop(external_id)
+    except Exception as e:
+        logger.warning("could not stop runner %s: %s", external_id, e)
+
+
+def stop_runner(job) -> None:
+    """Stop the job's runner on its provider, if it has one (best effort)."""
+    if not job.external_id or not job.provider or not runners.launches(job.provider.provider_type) \
+            or job.compute_profile is None:
+        return
+    try:
+        _stop_quietly(runners.for_profile(job.compute_profile, job.provider), job.external_id)
+    except runners.LaunchError as e:
+        logger.warning("inference job %s: can't stop runner %s: %s", job.job_id, job.external_id, e)
+
+
+def _runner_failed(job, reason: str) -> None:
+    """No runner will run the job: the platform's workers take it (when allowed), else it fails."""
+    from compute.models import InferenceJob
+
+    where = job.provider.name if job.provider else "the provider"
+    cpu = _platform_cpu() if PLATFORM_FALLBACK else None
+    if cpu is None:
+        finish(job, error=f"{where} couldn't run it: {reason}")
+        return
+    summary = {**(job.result_summary or {}), "runner_failed": {"provider": where, "reason": reason[:500]}}
+    if InferenceJob.objects.filter(pk=job.pk, status="pending").update(
+            provider=cpu, external_id="", runner_key_hash="", result_summary=summary):
+        job.provider, job.result_summary = cpu, summary
+        _dispatch(job)
 
 
 # ── The executor's side ──────────────────────────────────────────────────────
@@ -232,6 +337,41 @@ def claim_for_platform(job_id: str):
     return job
 
 
+def _key_matches(job, key: str) -> bool:
+    import secrets
+    return bool(key and job.runner_key_hash) and secrets.compare_digest(job.runner_key_hash, runners.key_hash(key))
+
+
+def claim_for_runner(job_id: str, key: str):
+    """
+    A launched runner takes its job: (job, None) now running, or (None, why not)
+    — "unknown" for a wrong job or key, "taken" when it isn't waiting (claimed,
+    finished or cancelled).
+    """
+    from compute.models import InferenceJob
+
+    with transaction.atomic():
+        # Only the job row is locked (provider is a nullable join: it can't be)
+        job = (InferenceJob.objects.select_for_update(of=("self",)).select_related("model_version", "project", "provider")
+               .filter(job_id=job_id).first())
+        if job is None or not _key_matches(job, key):
+            return None, "unknown"
+        if job.status != "pending":
+            return None, "taken"
+        _start(job)
+    return job, None
+
+
+def runner_job(job_id: str, key: str):
+    """The job, while it runs on the runner holding this key; None once it isn't its own."""
+    from compute.models import InferenceJob
+
+    job = InferenceJob.objects.select_related("model_version", "project", "provider").filter(job_id=job_id).first()
+    if job is None or not _key_matches(job, key) or job.status != "running" or job.agent_id:
+        return None
+    return job
+
+
 def renew(job) -> None:
     from compute.models import InferenceJob
     job.lease_expires_at = timezone.now() + LEASE
@@ -245,7 +385,7 @@ def remaining_ids(job) -> List[int]:
     return [i for i in job.image_ids if i not in done]
 
 
-def next_images(job, limit: int = CHUNK, request_base: str = "") -> List[dict]:
+def next_images(job, limit: int = CHUNK, request_base: str = "", base: str = "") -> List[dict]:
     """The next images to run, with download links; renews the claim."""
     from projects.models import ProjectImage
 
@@ -258,7 +398,7 @@ def next_images(job, limit: int = CHUNK, request_base: str = "") -> List[dict]:
         if pi is None:
             continue
         image = pi.image
-        out.append({"project_image_id": i, "url": file_url(image.storage_profile, image.storage_key, request_base)})
+        out.append({"project_image_id": i, "url": file_url(image.storage_profile, image.storage_key, request_base, base)})
     renew(job)
     return out
 
@@ -346,13 +486,20 @@ def sweep(now=None) -> dict:
 
     now = now or timezone.now()
     out = {"requeued": 0, "failed": 0, "moved": 0}
-    for job in InferenceJob.objects.filter(status="running", lease_expires_at__lt=now).select_related("provider"):
+    for job in (InferenceJob.objects.filter(status="running", lease_expires_at__lt=now)
+                .select_related("provider", "compute_profile")):
         if job.attempts >= InferenceJob.MAX_ATTEMPTS:
             finish(job, error=f"The executor stopped responding {job.attempts} times")
             out["failed"] += 1
             continue
+        reset = {}
+        if job.provider and runners.launches(job.provider.provider_type):
+            # Its runner stopped responding: stop it and forget it, so the job counts as being
+            # launched (not as a waiting job whose runner failed) until the new runner starts
+            stop_runner(job)
+            reset = {"external_id": "", "runner_key_hash": "", "launched_at": now}
         n = InferenceJob.objects.filter(pk=job.pk, status="running", lease_expires_at__lt=now).update(
-            status="pending", agent=None, lease_expires_at=None)
+            status="pending", agent=None, lease_expires_at=None, **reset)
         if n:
             out["requeued"] += 1
             _dispatch(job)
@@ -371,6 +518,50 @@ def sweep(now=None) -> dict:
             job.provider = cpu
             _dispatch(job)
             out["moved"] += 1
+
+    out.update(_check_runners(now))
+    return out
+
+
+def _check_runners(now) -> dict:
+    """
+    Launched jobs no runner took yet: ask the provider how the runner is doing.
+    One that won't run (image pull error, exited, gone) or hasn't taken the job
+    within LAUNCH_WAIT is stopped, and the job moves to the platform's workers
+    (or fails) with the reason.
+    """
+    from compute.models import InferenceJob
+
+    out = {"launched": 0, "runner_failed": 0}
+    waiting = (InferenceJob.objects.filter(status="pending", provider__provider_type__in=list(runners.RUNNERS))
+               .select_related("provider", "compute_profile"))
+    for job in waiting:
+        if not job.external_id:
+            # Not launched yet, or being launched (also after a requeue); a launch message that
+            # got lost (worker restart) is sent again
+            if (job.launched_at or job.created_at) < now - timedelta(minutes=2):
+                _dispatch(job)
+                out["launched"] += 1
+            continue
+        try:
+            state = runners.for_profile(job.compute_profile, job.provider).state(job.external_id)
+        except Exception as e:
+            logger.warning("inference job %s: can't read runner %s: %s", job.job_id, job.external_id, e)
+            state = runners.RunnerState("starting", f"The provider couldn't be asked: {e}")
+        late = job.launched_at < now - LAUNCH_WAIT
+        if state.phase in ("failed", "gone", "done"):
+            reason = state.reason or "The runner ended without taking the job"
+        elif late and state.phase == "running":
+            reason = (f"The runner started but didn't take the job within {int(LAUNCH_WAIT.total_seconds() // 60)} "
+                      "minutes (does its image have `malumetrix-infer run-job`, and can it reach the platform?)")
+        elif late:
+            reason = (f"The runner didn't start within {int(LAUNCH_WAIT.total_seconds() // 60)} minutes"
+                      + (f": {state.reason}" if state.reason else ""))
+        else:
+            continue
+        stop_runner(job)
+        _runner_failed(job, reason)
+        out["runner_failed"] += 1
     return out
 
 
@@ -383,6 +574,14 @@ def after_job(job_id: str) -> None:
     job = InferenceJob.objects.select_related("model_version__model", "project", "evaluation").filter(job_id=job_id).first()
     if job is None:
         return
+    if job.external_id:
+        # Its runner on a cluster or RunPod: gone with the job (it exits by itself when it
+        # finished it; a cancelled or failed one may still run). Not in this request.
+        try:
+            from api.tasks.inference_jobs import stop_inference_runner
+            stop_inference_runner.apply_async(kwargs={"job_id": job.job_id}, queue="activity")
+        except Exception:
+            logger.exception("inference job %s: couldn't ask to stop its runner", job.job_id)
     try:
         if job.purpose == "evaluation" and job.evaluation is not None:
             from api.tasks.champion_challenger import finish_evaluation

@@ -28,6 +28,7 @@ AUTH_ROOTS = {
     "get_request_context",              # organizations.dependencies (JWT or X-API-Key + org)
     "authenticate_agent_from_header",   # compute agents (X-Agent-Key + X-Agent-Secret)
     "authenticate_device",              # fleet devices (X-Device-Key)
+    "authenticate_inference_runner",    # runners started for one inference job (that job's key)
 }
 
 # (method, path relative to /api/v1): why it is public.
